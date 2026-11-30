@@ -9,6 +9,8 @@
   const DEV_CONFIG_URL = '/devConfig.txt';
 
   const DEV_INPUT_IDS = [
+    'wins-required',
+    'fever-time-sec',
     'dur-attack',
     'attack-boost-angle',
     'attack-cooldown',
@@ -75,6 +77,12 @@
         </div>
       </div>
       <div class="duration-form">
+        <label>승리 라운드 수 (선승, 1~10)
+          <input id="wins-required" type="number" min="1" max="10" step="1" value="3">
+        </label>
+        <label>피버타임 발동 시간 (데미지 2배, 초)
+          <input id="fever-time-sec" type="number" min="0" max="600" step="5" value="60">
+        </label>
         <label>공격 판정 → 기본공격(ATTACK) 유지시간 (초)
           <input id="dur-attack" type="number" min="0" max="60" step="0.1" value="0.5">
         </label>
@@ -346,6 +354,14 @@
 
   // [0번 키] 개발자 설정 패널 값 동기화
   function syncDurationInputs() {
+    const winsReq = root.InGameBack?.getWinsRequired?.();
+    if (winsReq !== undefined && $('wins-required')) {
+      $('wins-required').value = String(winsReq);
+    }
+    const feverSec = root.InGameBack?.getDoubleDamageTime?.();
+    if (feverSec !== undefined && $('fever-time-sec')) {
+      $('fever-time-sec').value = String(feverSec);
+    }
     const dur = root.InGameBack?.JUDGMENT_DURATION;
     if (dur) {
       if ($('dur-attack')) $('dur-attack').value = String(dur.ATTACK ?? 0.5);
@@ -447,6 +463,12 @@
   }
 
   function applyDurationFromInputs() {
+    if ($('wins-required')) {
+      root.InGameBack?.setWinsRequired?.($('wins-required').value);
+    }
+    if ($('fever-time-sec')) {
+      root.InGameBack?.setDoubleDamageTime?.($('fever-time-sec').value);
+    }
     root.InGameBack?.setJudgmentDurations?.({
       ATTACK: $('dur-attack')?.value,
       ATTACK_SUCCESS_HIT: $('dur-attack-hit')?.value,
@@ -743,6 +765,8 @@
   function applyConfigValues(config = {}) {
     if (!config || typeof config !== 'object' || Object.keys(config).length === 0) return false;
     // DOM 패널이 아직 마운트되지 않은 상태(로비 배경/초기 실행)에서도 백엔드·프론트엔드에 즉시 반영
+    if (config['wins-required'] !== undefined) root.InGameBack?.setWinsRequired?.(config['wins-required']);
+    if (config['fever-time-sec'] !== undefined) root.InGameBack?.setDoubleDamageTime?.(config['fever-time-sec']);
     const durUpdates = {};
     if (config['dur-attack'] !== undefined) durUpdates.ATTACK = config['dur-attack'];
     if (config['dur-attack-hit'] !== undefined) durUpdates.ATTACK_SUCCESS_HIT = config['dur-attack-hit'];

@@ -403,13 +403,15 @@
   let setResultDisplaySec = 4.568; // PC/Sound/lose.mp3 길이(2.568초) + 2초 여유 (로드 시 자동 동기화)
   const SET_DOUBLE_DAMAGE_SEC = 60.0;
   const SET_COUNTDOWN_WINDOW_SEC = 10.0;
-  const MATCH_WINS_REQUIRED = 3; // 5판 3선승제
+  const MATCH_WINS_REQUIRED = 3; // 기본 5판 3선승제 (개발자 패널에서 1~10 조절 가능)
+  let setDoubleDamageSec = SET_DOUBLE_DAMAGE_SEC;
+  let matchWinsRequired = MATCH_WINS_REQUIRED;
 
   const setState = {
     phase: 'INTRO', // 'INTRO' -> 'READY' -> 'READY_CUE' -> 'PLAYING' -> 'RESULT' -> ('MATCH_END' | next 'INTRO')
     setNumber: 1,
     lastWinner: null,
-    winsRequired: MATCH_WINS_REQUIRED,
+    winsRequired: matchWinsRequired,
     scores: {
       PLAYER_1: 0,
       PLAYER_2: 0,
@@ -430,13 +432,39 @@
     winner: null,
     resultTimer: 0,
     elapsedTime: 0,
-    doubleDamageTime: SET_DOUBLE_DAMAGE_SEC,
+    doubleDamageTime: setDoubleDamageSec,
     countdownWindow: SET_COUNTDOWN_WINDOW_SEC,
     isDoubleDamage: false,
     damageMultiplier: 1,
     countdownRemaining: 0,
     lastClashEffect: null,
   };
+
+  function setWinsRequired(value) {
+    const num = Math.round(Number(value));
+    if (Number.isFinite(num) && num >= 1 && num <= 10) {
+      matchWinsRequired = num;
+      setState.winsRequired = matchWinsRequired;
+    }
+    return matchWinsRequired;
+  }
+
+  function getWinsRequired() {
+    return matchWinsRequired;
+  }
+
+  function setDoubleDamageTime(value) {
+    const num = Number(value);
+    if (Number.isFinite(num) && num >= 0 && num <= 600) {
+      setDoubleDamageSec = Number(num.toFixed(2));
+      setState.doubleDamageTime = setDoubleDamageSec;
+    }
+    return setDoubleDamageSec;
+  }
+
+  function getDoubleDamageTime() {
+    return setDoubleDamageSec;
+  }
 
   function resetSetState({ nextSet = false } = {}) {
     if (nextSet) {
@@ -448,6 +476,8 @@
       setState.scores.PLAYER_2 = 0;
       setState.matchWinner = null;
     }
+    setState.winsRequired = matchWinsRequired;
+    setState.doubleDamageTime = setDoubleDamageSec;
     setState.phase = 'INTRO';
     setState.introTimer = setIntroDurationSec;
     setState.introDuration = setIntroDurationSec;
@@ -2077,6 +2107,10 @@
     resetSetState,
     setIntroDuration,
     setResultDuration,
+    setWinsRequired,
+    getWinsRequired,
+    setDoubleDamageTime,
+    getDoubleDamageTime,
     setPaused,
     isPaused,
     restartMatch,

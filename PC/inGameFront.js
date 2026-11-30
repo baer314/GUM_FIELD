@@ -1091,15 +1091,37 @@
       }
     }
 
-    // 0-1) 중앙 상단 5판 3선승제 승점 불빛 & 매치 종료 통합 화면 UI 갱신 (변경 시에만 DOM 갱신)
+    // 0-1) 중앙 상단 승점 불빛 & 매치 종료 통합 화면 UI 갱신 (변경 시에만 DOM 갱신)
     const p1Score = Number(setInfo.scores?.PLAYER_1) || 0;
     const p2Score = Number(setInfo.scores?.PLAYER_2) || 0;
     const curSetNum = Number(setInfo.setNumber) || 1;
-    const nextScoreKey = `${p1Score}:${p2Score}:${curSetNum}`;
+    const winsReq = Math.max(1, Math.min(10, Math.round(Number(setInfo.winsRequired) || 3)));
+    const nextScoreKey = `${p1Score}:${p2Score}:${curSetNum}:${winsReq}`;
     if (nextScoreKey !== lastScoreKey) {
       lastScoreKey = nextScoreKey;
-      if (!cachedScoreDots && typeof document !== 'undefined') {
-        cachedScoreDots = document.querySelectorAll?.('.score-dot') || [];
+      if (typeof document !== 'undefined') {
+        const p1Group = document.querySelector?.('.score-p1');
+        const p2Group = document.querySelector?.('.score-p2');
+        const syncGroupDots = (groupEl, playerId) => {
+          if (!groupEl || typeof document.createElement !== 'function') return;
+          const existing = groupEl.querySelectorAll?.('.score-dot') || [];
+          if (existing.length !== winsReq) {
+            groupEl.replaceChildren?.();
+            for (let i = 1; i <= winsReq; i += 1) {
+              const dot = document.createElement('span');
+              dot.className = 'score-dot';
+              dot.dataset.player = playerId;
+              dot.dataset.index = String(i);
+              groupEl.append?.(dot);
+            }
+            cachedScoreDots = null;
+          }
+        };
+        syncGroupDots(p1Group, 'PLAYER_1');
+        syncGroupDots(p2Group, 'PLAYER_2');
+        if (!cachedScoreDots) {
+          cachedScoreDots = document.querySelectorAll?.('.score-dot') || [];
+        }
       }
       for (const dot of cachedScoreDots || []) {
         const pId = dot.dataset?.player;
