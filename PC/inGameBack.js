@@ -2032,13 +2032,13 @@
     }
   }
 
-  function start(players = [], rates = new Map()) {
+  function start(players = [], rates = new Map(), onBackToLobby) {
     active = true;
     paused = false;
     currentPlayers = players;
     currentRates = rates;
     resetSetState();
-    root.InGameFront?.start(() => stop());
+    root.InGameFront?.start(() => { stop(); onBackToLobby?.(); });
     tick();
     startLoop();
   }

@@ -42,7 +42,7 @@ if not exist "package.json" (
 :: 5. 환경 변수 설정
 set "HOST=0.0.0.0"
 set "PUBLIC_BASE_URL=http://%IP_ADDR%:8080"
-set "TRANSPORT=relay"
+if not defined TRANSPORT set "TRANSPORT=auto"
 
 echo ========================================
 echo 실행 폴더      : %CD%

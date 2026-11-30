@@ -9,6 +9,7 @@
   const error = (code, message, playerId) => emit('onError', { code, message, playerId });
   function state(peer, value) {
     if (peer.state === value) return;
+    if (value === 'ready') clearTimeout(peer.timer);
     if (value === 'disconnected') {
       peer.buttonQueue.length = 0;
       peer.latestButton = peer.appliedButton = 0;
@@ -16,7 +17,26 @@
     peer.state = value; emit('onPlayerState', peer.id, value);
   }
   function dispose(peer) {
-    peer.channel?.close(); peer.pc?.close(); peer.pending.length = 0;
+    clearTimeout(peer.timer);
+    const { channel, pc } = peer;
+    peer.pc = peer.channel = null;
+    channel?.close(); pc?.close(); peer.pending.length = 0;
+  }
+  function requestRelay(peer) {
+    if (room?.transport !== 'auto' || peer.transport !== 'p2p') return false;
+    if (peer.state === 'switching') return true;
+    state(peer, 'switching');
+    dispose(peer);
+    try {
+      send({ type: 'FALLBACK_RELAY', target_id: peer.id, join_id: peer.joinId });
+      peer.timer = setTimeout(() => {
+        if (peers.get(peer.id) !== peer || peer.state !== 'switching') return;
+        state(peer, 'disconnected');
+        error('FALLBACK_TIMEOUT', '중계 전환 응답이 없습니다. 컨트롤러를 다시 입장시키세요.', peer.id);
+      }, 5000);
+    }
+    catch (cause) { state(peer, 'disconnected'); error('CONNECTION_ERROR', cause.message, peer.id); }
+    return true;
   }
   function clearRoomTimer() {
     clearTimeout(roomTimer); roomTimer = null;
@@ -67,23 +87,25 @@
       }
       peer.count++;
       peer.lastReceivedAt = performance.now(); peer.latest = message;
-      if (!room.button_events) receiveButton(peer, message.payload.button);
+      if (peer.transport === 'p2p' || !room.button_events) receiveButton(peer, message.payload.button);
       emit('onSensorData', peer.id, message.timestamp, message.payload);
     } else { peer.invalid++; error('INVALID_INPUT', '센서 데이터 형식을 확인하세요.', peer.id); }
   }
-  async function addPlayer(id, token) {
+  async function addPlayer(id, token, transport, joinId) {
     if (!P.playerId(id) || peers.has(id)) throw new Error('중복 또는 잘못된 플레이어 ID');
-    const peer = { id, state: null, pc: null, channel: null, pending: [],
+    const peer = { id, transport, joinId, state: null, started: false, pc: null, channel: null, pending: [], timer: null,
       buttonQueue: [], latestButton: 0, appliedButton: 0,
       lastSeq: -1, count: 0, missing: 0, invalid: 0, latest: null, lastReceivedAt: null };
     peers.set(id, peer); state(peer, 'joined');
-    if (room.transport === 'relay') { state(peer, 'ready'); return; }
-    const active = () => token === generation && peers.get(id) === peer;
+    if (transport === 'relay') { state(peer, 'ready'); return; }
+    const active = () => token === generation && peers.get(id) === peer && peer.transport === 'p2p'
+      && (room.transport !== 'auto' || !['switching', 'disconnected'].includes(peer.state));
+    if (room.transport === 'auto') peer.timer = setTimeout(() => requestRelay(peer), 6000);
     try {
       const pc = peer.pc = new RTCPeerConnection({ iceServers: room.ice_servers });
       let offerSent = false;
       const earlyCandidates = [];
-      const sendCandidate = (candidate) => send({ type: 'WEBRTC_ICE_CANDIDATE', target_id: id, candidate });
+      const sendCandidate = (candidate) => send({ type: 'WEBRTC_ICE_CANDIDATE', target_id: id, join_id: joinId, candidate });
       pc.onicecandidate = ({ candidate }) => {
         if (!candidate || !active()) return;
         const value = candidate.toJSON();
@@ -95,22 +117,23 @@
       pc.onconnectionstatechange = () => {
         if (!active()) return;
         if (['failed', 'disconnected', 'closed'].includes(pc.connectionState)) {
+          if (requestRelay(peer)) return;
           state(peer, 'disconnected');
           if (pc.connectionState === 'failed') error('P2P_FAILED', '직접 연결 실패. 컨트롤러를 나갔다 다시 입장시키세요.', id);
         } else if (pc.connectionState === 'connected' && peer.channel?.readyState === 'open') state(peer, 'ready');
       };
       const channel = peer.channel = pc.createDataChannel('game');
       channel.onopen = () => { if (active()) state(peer, 'ready'); };
-      channel.onclose = () => { if (active()) state(peer, 'disconnected'); };
-      channel.onerror = () => { if (active()) error('CHANNEL_ERROR', 'DataChannel 오류', id); };
+      channel.onclose = () => { if (active() && !requestRelay(peer)) state(peer, 'disconnected'); };
+      channel.onerror = () => { if (active() && !requestRelay(peer)) error('CHANNEL_ERROR', 'DataChannel 오류', id); };
       channel.onmessage = ({ data }) => { if (active()) receive(peer, P.parse(data)); };
       await pc.setLocalDescription(await pc.createOffer());
       if (!active()) return;
-      send({ type: 'WEBRTC_OFFER', target_id: id, sdp: pc.localDescription.sdp });
+      send({ type: 'WEBRTC_OFFER', target_id: id, join_id: joinId, sdp: pc.localDescription.sdp });
       offerSent = true;
       for (const candidate of earlyCandidates.splice(0)) sendCandidate(candidate);
     } catch (cause) {
-      if (active()) { state(peer, 'disconnected'); error('P2P_FAILED', cause.message, id); }
+      if (active() && !requestRelay(peer)) { state(peer, 'disconnected'); error('P2P_FAILED', cause.message, id); }
     }
   }
   function createRoom(serverUrl, callbacks = {}) {
@@ -149,8 +172,15 @@
             if (m.type === 'ROOM_CREATED') {
               clearRoomTimer();
               room = m; pendingReject = null; emit('onRoomCreated', m); resolve(m);
-            } else if (m.type === 'PLAYER_JOINED') await addPlayer(m.assigned_id, token);
-            else if (m.type === 'PLAYER_LEFT') {
+            } else if (m.type === 'PLAYER_JOINED') await addPlayer(m.assigned_id, token, m.transport ?? room.transport, m.join_id);
+            else if (m.type === 'TRANSPORT_CHANGED' && room?.transport === 'auto' && m.transport === 'relay') {
+              const peer = peers.get(m.assigned_id);
+              if (peer?.transport !== 'p2p') return;
+              peer.transport = 'relay';
+              state(peer, 'switching');
+              dispose(peer);
+              state(peer, 'ready');
+            } else if (m.type === 'PLAYER_LEFT') {
               const peer = peers.get(m.assigned_id);
               if (peer) { state(peer, 'disconnected'); peers.delete(peer.id); dispose(peer); }
             } else if (m.type === 'ERROR') {
@@ -158,55 +188,81 @@
               if (!room) { clearRoomTimer(); pendingReject?.(new Error(m.message)); pendingReject = null; }
             } else if (m.type === 'BUTTON_CHANGE' && room?.button_events) {
               const peer = peers.get(m.sender_id);
-              if (peer) receiveButton(peer, m.button);
+              if (peer?.transport === 'relay') receiveButton(peer, m.button);
             } else if (m.type === 'SENSOR') {
               const peer = peers.get(m.sender_id);
-              if (room?.transport !== 'relay') throw new Error('직접 연결 모드에 서버 중계 입력이 도착했습니다.');
+              if (peer && peer.transport !== 'relay') throw new Error('직접 연결 모드에 서버 중계 입력이 도착했습니다.');
               if (peer) receive(peer, m);
             } else if (m.type === 'WEBRTC_ANSWER' || m.type === 'WEBRTC_ICE_CANDIDATE') {
               const peer = peers.get(m.sender_id);
-              if (!peer?.pc) return;
-              if (m.type === 'WEBRTC_ANSWER') {
-                await peer.pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
-                while (peer.pending.length && active() && peers.get(peer.id) === peer) await peer.pc.addIceCandidate(peer.pending.shift());
-              } else if (peer.pc.remoteDescription) await peer.pc.addIceCandidate(m.candidate);
-              else {
-                if (peer.pending.length >= 128) throw new Error('ICE 후보가 너무 많습니다.');
-                peer.pending.push(m.candidate);
+              const pc = peer?.pc;
+              if (!pc) return;
+              try {
+                if (m.type === 'WEBRTC_ANSWER') {
+                  await pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
+                  while (peer.pending.length && active() && peer.pc === pc) await pc.addIceCandidate(peer.pending.shift());
+                } else if (pc.remoteDescription) await pc.addIceCandidate(m.candidate);
+                else {
+                  if (peer.pending.length >= 128) throw new Error('ICE 후보가 너무 많습니다.');
+                  peer.pending.push(m.candidate);
+                }
+              } catch (cause) {
+                if (active() && peers.get(peer.id) === peer && peer.pc === pc && !requestRelay(peer)) throw cause;
               }
             }
-          } catch (cause) { if (active()) error('CONNECTION_ERROR', cause.message, m.sender_id || m.assigned_id); }
+          } catch (cause) {
+            if (!active()) return;
+            error('CONNECTION_ERROR', cause.message, m.sender_id || m.assigned_id);
+          }
         };
       } catch (cause) { pendingReject = null; reject(cause); }
     });
   }
-  function sendGameStart() {
-    const ready = [...peers.values()].filter((peer) => peer.state === 'ready');
+  function sendGameStart(targetId) {
+    const targeted = targetId !== undefined;
+    const candidates = targeted ? [peers.get(targetId)] : [...peers.values()];
+    const ready = candidates.filter(peer => peer?.state === 'ready' && !(targeted && peer.started));
+    if (targeted && !ready.length) return 0;
     if (!ready.length) throw new Error('준비된 컨트롤러가 없습니다.');
-    if (room.transport === 'relay') send({ type: 'GAME_START' });
-    else {
-      for (const peer of ready) {
-        if (peer.channel.readyState !== 'open' || peer.channel.bufferedAmount > 262144) throw new Error(`${peer.id}의 송신 상태를 확인하세요.`);
-      }
-      for (const peer of ready) peer.channel.send(JSON.stringify({ type: 'GAME_START' }));
+    if (!targeted && room.transport === 'auto' && candidates.some(p => ['joined', 'switching'].includes(p.state))) {
+      throw new Error('컨트롤러 연결을 준비하고 있습니다.');
     }
+    const direct = ready.filter(peer => peer.transport === 'p2p');
+    for (const peer of direct) {
+      if (peer.channel.readyState !== 'open' || peer.channel.bufferedAmount > 262144) throw new Error(`${peer.id}의 송신 상태를 확인하세요.`);
+    }
+    if (room.transport !== 'p2p') {
+      send(targeted ? { type: 'RESUME_PLAYER', target_id: targetId, join_id: ready[0].joinId } : { type: 'GAME_START' });
+    }
+    for (const peer of direct) peer.channel.send(JSON.stringify({ type: 'GAME_START' }));
     for (const peer of ready) {
-      peer.buttonQueue.length = 0;
-      peer.appliedButton = peer.latestButton;
+      peer.started = true;
+      if (!targeted) {
+        peer.buttonQueue.length = 0;
+        peer.appliedButton = peer.latestButton;
+      }
     }
     return ready.length;
   }
   function getStats() {
-    return [...peers.values()].map(({ id, state, count, missing, invalid, lastSeq, latest, lastReceivedAt }) =>
-      ({ id, state, count, missing, invalid, lastSeq, latest, lastReceivedAt }));
+    return [...peers.values()].map(({ id, transport, state, count, missing, invalid, lastSeq, latest, lastReceivedAt }) =>
+      ({ id, transport, state, count, missing, invalid, lastSeq, latest, lastReceivedAt }));
+  }
+  function endGame() {
+    for (const peer of peers.values()) peer.started = false;
+    if (room && room.transport !== 'p2p') {
+      try { send({ type: 'GAME_STOP' }); }
+      catch (cause) { error('CONNECTION_ERROR', cause.message); }
+    }
   }
   async function getConnectionStats() {
     const result = [];
     const token = generation;
     for (const peer of [...peers.values()]) {
-      const active = () => token === generation && peers.get(peer.id) === peer;
+      const pc = peer.pc;
+      const active = () => token === generation && peers.get(peer.id) === peer && peer.pc === pc;
       if (!active()) continue;
-      if (!peer.pc) { result.push({ id: peer.id, transport: 'relay' }); continue; }
+      if (!pc) { result.push({ id: peer.id, transport: peer.transport }); continue; }
       let stats;
       try { stats = await peer.pc.getStats(); }
       catch (cause) {
@@ -223,5 +279,5 @@
     }
     return result;
   }
-  root.GameNetwork = { createRoom, sendGameStart, close, getStats, getConnectionStats, consumeButton };
+  root.GameNetwork = { createRoom, sendGameStart, endGame, close, getStats, getConnectionStats, consumeButton };
 })(globalThis);

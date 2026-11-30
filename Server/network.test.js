@@ -96,6 +96,22 @@ test('start validates every ready channel before sending to any player', async (
   assert.equal(b.connections[1].channel.sent.length, 1);
 });
 
+test('alternating direct rejoins start only the new channel once', async (t) => {
+  const b = browser(t), ws = await b.room();
+  const players = [...b.connections];
+  b.network.sendGameStart();
+  for (const index of [0, 1, 0, 1]) {
+    const id = 'PLAYER_' + (index + 1);
+    await ws.message({ type: 'PLAYER_LEFT', assigned_id: id });
+    await ws.message({ type: 'PLAYER_JOINED', assigned_id: id });
+    players[index] = b.connections.at(-1);
+    players[index].channel.onopen();
+    assert.equal(b.network.sendGameStart(id), 1);
+    assert.equal(b.network.sendGameStart(id), 0);
+    for (const { channel } of players) assert.deepEqual(channel.sent, [{ type: 'GAME_START' }]);
+  }
+});
+
 test('one stats failure does not prevent collecting other player diagnostics', async (t) => {
   const b = browser(t); await b.room();
   b.connections[0].getStats = async () => { throw new Error('stats unavailable'); };
@@ -107,6 +123,26 @@ test('one stats failure does not prevent collecting other player diagnostics', a
   const result = await b.network.getConnectionStats();
   assert(result.some((item) => item.id === 'PLAYER_1' && item.error === 'stats unavailable'));
   assert(result.some((item) => item.id === 'PLAYER_2' && item.local === 'host' && item.remote === 'srflx'));
+});
+
+test('auto: silent RTC times out, then a delayed relay confirmation restores only that player', async (t) => {
+  const b = browser(t), errors = [];
+  const opening = b.network.createRoom('ws://example.test/ws', { onError: e => errors.push(e.code) });
+  const ws = b.sockets[0]; ws.readyState = 1; ws.onopen();
+  await ws.message({ type: 'ROOM_CREATED', transport: 'auto', ice_servers: [] }); await opening;
+  await ws.message({ type: 'PLAYER_JOINED', assigned_id: 'PLAYER_1', transport: 'p2p', join_id: 1 });
+  await ws.message({ type: 'PLAYER_JOINED', assigned_id: 'PLAYER_2', transport: 'p2p', join_id: 2 });
+  b.connections[1].channel.onopen();
+  assert.throws(() => b.network.sendGameStart());
+  [...b.timers.values()].find(timer => timer.ms === 6000).callback();
+  assert.deepEqual(ws.sent.at(-1), { type: 'FALLBACK_RELAY', target_id: 'PLAYER_1', join_id: 1 });
+  [...b.timers.values()].find(timer => timer.ms === 5000).callback();
+  assert.deepEqual(errors, ['FALLBACK_TIMEOUT']);
+  assert.equal(b.network.getStats()[0].state, 'disconnected');
+  await ws.message({ type: 'TRANSPORT_CHANGED', assigned_id: 'PLAYER_1', transport: 'relay' });
+  assert.equal(b.network.getStats()[0].state, 'ready');
+  assert.equal(b.network.sendGameStart(), 2);
+  assert.equal(b.connections[1].channel.sent.length, 1);
 });
 
 test('leaving during stats collection does not abort the export', async (t) => {
