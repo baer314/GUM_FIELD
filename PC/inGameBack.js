@@ -224,6 +224,21 @@
     return defenseAngleThreshold;
   }
 
+  // 공격 발동 시 정면 투영 검 선분 최소 길이 (검끝을 정면/히트박스 중앙으로 향한 채 짧을 때는 공격 불가, 개발자 패널에서 조절 가능)
+  let attackMinSegmentLength = 0.5;
+
+  function setAttackMinSegmentLength(value) {
+    const num = Number(value);
+    if (Number.isFinite(num) && num >= 0) {
+      attackMinSegmentLength = num;
+    }
+    return attackMinSegmentLength;
+  }
+
+  function getAttackMinSegmentLength() {
+    return attackMinSegmentLength;
+  }
+
   // 방어 판정 시 방어자의 정면 투영 검 선분 최소 길이 (검끝을 중앙으로 향하면 선분이 짧아져 방어 불가, 개발자 패널에서 조절 가능)
   let defenseMinSegmentLength = 1.0;
 
@@ -508,6 +523,8 @@
       player.attackDirectionLocked = false;
       player.attackCooldown = 0;
       player.attackTriggerStreak = 0;
+      player.recentSwingRatios = [];
+      player.attackSustainElapsed = 0;
       player.attackBoost = null;
       player.accelAimVel = { x: 0, y: 0 };
       player.accelAimOffset = { x: 0, y: 0 };
@@ -586,6 +603,10 @@
   const ACCEL_AIM_DEADZONE = 0.8;          // 미세 손떨림 무시용 선형가속도 데드존 (m/s^2)
   const ACCEL_AIM_MAX_OFFSET = 0.55;       // 보조 조준으로 이동할 수 있는 최대 손목 오프셋 반경
   const ATTACK_TRIGGER_FRAMES = 2;         // 단발성 1프레임 스파이크 무시를 위한 연속 기준 초과 프레임 수
+  const ATTACK_SUSTAIN_WINDOW_TICKS = 10;  // 큰 스윙 중 공격 유지 여부를 판단할 최근 틱 수 (10틱 ≈ 0.167초)
+  const ATTACK_SUSTAIN_RATIO = 0.45;       // 공격 기준 각속도 대비 지난 10틱 평균 유지 비율 (0.45 = 45%)
+  const ATTACK_SUSTAIN_MIN_CURRENT_RATIO = 0.25; // 현재 틱에서도 최소 유지되어야 하는 각속도 비율 (스윙 정지 시 즉시 종료)
+  const ATTACK_SUSTAIN_MAX_EXTRA_SEC = 0.8;      // 무한 연장 방지용 최대 추가 유지 시간 (초)
 
   function setAccelAimGain(value) {
     const num = Number(value);
@@ -778,6 +799,8 @@
       attackDirectionLocked: false,                // 현재 공격의 방향이 고정되었는지 여부
       attackCooldown: 0,                           // 공격 종료 후 회수 반동 오인식 방지용 쿨다운 (초)
       attackTriggerStreak: 0,                      // 각속도 기준치 연속 초과 프레임 카운터 (1프레임 스파이크 필터링)
+      recentSwingRatios: [],                       // 최근 10틱 동안의 기준 각속도 대비 스윙 속도 비율 기록
+      attackSustainElapsed: 0,                     // 각속도 유지로 연장된 누적 공격 시간 (초)
       attackBoost: null,                           // 공격 시 실제 움직임보다 더 나아갔다 원위치로 복귀하는 회전 보정 { axis, totalDuration }
       accelAimVel: { x: 0, y: 0 },                 // 선형가속도 보조 조준 내부 속도
       accelAimOffset: { x: 0, y: 0 },              // 선형가속도 기반 팔/검 보조 조준 오프셋 (armPivot 로컬 xy)
@@ -903,6 +926,8 @@
           playerData[playerId].tilt = targetTilt;
           playerData[playerId].angularVelocity = { x: 0, y: 0, z: 0 };
           playerData[playerId].attackTriggerStreak = 0;
+          playerData[playerId].recentSwingRatios = [];
+          playerData[playerId].attackSustainElapsed = 0;
           playerData[playerId].attackBoost = null;
           playerData[playerId].accelAimVel = { x: 0, y: 0 };
           playerData[playerId].accelAimOffset = { x: 0, y: 0 };
@@ -1008,10 +1033,47 @@
     }
     if (newState === PLAYER_STATE.ATTACK && prevState !== PLAYER_STATE.ATTACK) {
       player.attackBoost = createAttackBoost(player, player.stateDuration);
+      player.attackSustainElapsed = 0;
     } else if (newState !== PLAYER_STATE.ATTACK) {
       player.attackBoost = null;
+      player.attackSustainElapsed = 0;
     }
     return true;
+  }
+
+  // 최근 10틱 동안의 공격 기준 각속도 대비 현재 스윙 속도 비율을 기록
+  function recordSwingRatio(player) {
+    if (!player) return 0;
+    const av = player.angularVelocity || { x: 0, y: 0, z: 0 };
+    const rX = ATTACK_ANGULAR_THRESHOLD.x > 0 ? Math.abs(av.x || 0) / ATTACK_ANGULAR_THRESHOLD.x : 0;
+    const rY = ATTACK_ANGULAR_THRESHOLD.y > 0 ? Math.abs(av.y || 0) / ATTACK_ANGULAR_THRESHOLD.y : 0;
+    const rZ = ATTACK_ANGULAR_THRESHOLD.z > 0 ? Math.abs(av.z || 0) / ATTACK_ANGULAR_THRESHOLD.z : 0;
+    const ratio = Math.max(rX, rY, rZ);
+    if (!Array.isArray(player.recentSwingRatios)) {
+      player.recentSwingRatios = [];
+    }
+    player.recentSwingRatios.push(ratio);
+    if (player.recentSwingRatios.length > ATTACK_SUSTAIN_WINDOW_TICKS) {
+      player.recentSwingRatios.shift();
+    }
+    return ratio;
+  }
+
+  // 지난 10틱 동안 일정 각속도 이상을 유지하며 계속 크게 휘두르는 중인지 판정
+  function shouldSustainAttack(player) {
+    if (!player || player.state !== PLAYER_STATE.ATTACK) return false;
+    if (player.button === 1 || player.attackHasHit) return false;
+    if ((Number(player.attackSustainElapsed) || 0) >= ATTACK_SUSTAIN_MAX_EXTRA_SEC) return false;
+    const ratios = player.recentSwingRatios;
+    if (!Array.isArray(ratios) || ratios.length === 0) return false;
+
+    let sum = 0;
+    for (let i = 0; i < ratios.length; i += 1) {
+      sum += ratios[i];
+    }
+    const avgRatio = sum / ratios.length;
+    const latestRatio = ratios[ratios.length - 1];
+    return avgRatio >= ATTACK_SUSTAIN_RATIO && latestRatio >= ATTACK_SUSTAIN_MIN_CURRENT_RATIO;
   }
 
   // 플레이어 정보에 저장된 쿼터니언 기반 각속도(angularVelocity)와 버튼으로부터 현재 동작(준비상태/기본공격/방어) 판정
@@ -1025,6 +1087,17 @@
     if (player.attackCooldown > 0) {
       player.attackTriggerStreak = 0;
       return PLAYER_STATE.IDLE;
+    }
+    // 정면 투영 검 선분이 최소 기준보다 짧으면(정면/히트박스 내부 찔러넣기 상태) 공격 발동 차단
+    if (attackMinSegmentLength > 0) {
+      const seg = player.frontalSegment || player.swordCollider?.frontalSegment;
+      if (seg) {
+        const segLen = Math.hypot(seg.tip.x - seg.handle.x, seg.tip.y - seg.handle.y);
+        if (segLen < attackMinSegmentLength) {
+          player.attackTriggerStreak = 0;
+          return PLAYER_STATE.IDLE;
+        }
+      }
     }
     const av = player.angularVelocity || { x: 0, y: 0, z: 0 };
     const exceedsThreshold =
@@ -1964,6 +2037,9 @@
     }
 
     for (const [playerId, player] of Object.entries(playerData)) {
+      // 0-0) 최근 10틱 각속도 이력 갱신 (큰 스윙 중 공격 유지 판정용)
+      recordSwingRatio(player);
+
       // 0) 공격 유지시간이 끝난 뒤에만 공격 후 쿨다운(후딜레이) 차감
       if (player.state !== PLAYER_STATE.ATTACK && player.attackCooldown > 0) {
         player.attackCooldown = Math.max(0, Number((player.attackCooldown - dt).toFixed(4)));
@@ -1973,13 +2049,19 @@
       if (player.stateDuration > 0) {
         player.stateDuration = Math.max(0, Number((player.stateDuration - dt).toFixed(4)));
         if (player.stateDuration <= 0) {
-          // 공격(ATTACK) 유지시간이 끝난 시점부터 쿨다운(후딜레이) 시작 -> 이 시간 동안 재공격 차단 및 검 회전 둔화
-          if (player.state === PLAYER_STATE.ATTACK && attackCooldownDuration > 0) {
-            player.attackCooldown = attackCooldownDuration;
+          // 공격(ATTACK) 중 지난 10틱 동안 일정 각속도를 유지하며 크게 휘두르는 중이면 공격 상태 유지
+          if (player.state === PLAYER_STATE.ATTACK && shouldSustainAttack(player)) {
+            player.stateDuration = Number(dt.toFixed(4));
+            player.attackSustainElapsed = Number(((Number(player.attackSustainElapsed) || 0) + dt).toFixed(4));
+          } else {
+            // 공격(ATTACK) 유지시간이 끝난 시점부터 쿨다운(후딜레이) 시작 -> 이 시간 동안 재공격 차단 및 검 회전 둔화
+            if (player.state === PLAYER_STATE.ATTACK && attackCooldownDuration > 0) {
+              player.attackCooldown = attackCooldownDuration;
+            }
+            // 유지시간이 0 이하로 만료되면 기본상태(또는 방어 유지 시 방어)로 복귀
+            const fallbackState = player.button === 1 ? PLAYER_STATE.DEFENSE : PLAYER_STATE.IDLE;
+            setPlayerState(player, fallbackState, 0, { force: true });
           }
-          // 유지시간이 0 이하로 만료되면 기본상태(또는 방어 유지 시 방어)로 복귀
-          const fallbackState = player.button === 1 ? PLAYER_STATE.DEFENSE : PLAYER_STATE.IDLE;
-          setPlayerState(player, fallbackState, 0, { force: true });
         }
       }
 
@@ -2136,6 +2218,8 @@
     getDefenseSwordOffset,
     setDefenseAngleThreshold,
     getDefenseAngleThreshold,
+    setAttackMinSegmentLength,
+    getAttackMinSegmentLength,
     setDefenseMinSegmentLength,
     getDefenseMinSegmentLength,
     setAttackCooldownDuration,
