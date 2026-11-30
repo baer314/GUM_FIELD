@@ -12,11 +12,39 @@ import org.json.JSONObject
 object Packet {
     // ---- 서버/PC → 앱 ----
     const val JOIN_SUCCESS = "JOIN_SUCCESS"
+    const val TRANSPORT_CHANGED = "TRANSPORT_CHANGED"
     const val GAME_START = "GAME_START"
     const val ERROR = "ERROR"
     const val ROOM_CLOSED = "ROOM_CLOSED"
     const val WEBRTC_OFFER = "WEBRTC_OFFER"
     const val WEBRTC_ICE_CANDIDATE = "WEBRTC_ICE_CANDIDATE"
+
+    /**
+     * 게임 피드백 (PC → 각 폰). p2p는 DataChannel `game`, relay는 WebSocket으로 온다.
+     * {"type":"GAME_FEEDBACK","target_id":"PLAYER_2","event_id":7,"event":"HIT_TAKEN"}
+     *  - target_id: 받을 플레이어. 내 assigned_id와 같을 때만 처리
+     *  - event_id: 같은 값이 또 오면 무시 (중계 전환·재경기 때도 기록 유지, 새 JOIN_SUCCESS에서 초기화)
+     *  - event: FEEDBACK_* 값
+     * 마지막 타격으로 승패가 정해지면 타격 이벤트와 승패 이벤트가 연달아 온다.
+     */
+    const val GAME_FEEDBACK = "GAME_FEEDBACK"
+
+    /** 내가 때림 */
+    const val FEEDBACK_HIT_GIVEN = "HIT_GIVEN"
+    /** 내가 맞음 */
+    const val FEEDBACK_HIT_TAKEN = "HIT_TAKEN"
+    /** 내가 막음 */
+    const val FEEDBACK_BLOCK_SUCCESS = "BLOCK_SUCCESS"
+    /** 내 공격이 막힘 */
+    const val FEEDBACK_ATTACK_BLOCKED = "ATTACK_BLOCKED"
+    /** 맞공격 패리 (두 폰 모두 받음) */
+    const val FEEDBACK_PARRY = "PARRY"
+    /** 세트 승리 / 패배 */
+    const val FEEDBACK_SET_WIN = "SET_WIN"
+    const val FEEDBACK_SET_LOSS = "SET_LOSS"
+    /** 경기 최종 승리 / 패배. 같은 방에서 재경기할 수 있도록 연결은 유지한다 */
+    const val FEEDBACK_MATCH_WIN = "MATCH_WIN"
+    const val FEEDBACK_MATCH_LOSS = "MATCH_LOSS"
 
     /** JOIN_SUCCESS.transport 값 */
     const val TRANSPORT_P2P = "p2p"
@@ -37,7 +65,11 @@ object Packet {
         .put("type", "JOIN_ROOM")
         .put("pin", pin)
         .put("client_type", "CONTROLLER")
+        .put("auto_fallback", true)
+        .put("game_feedback", true)
         .toString()
+
+    fun fallbackRelay(): String = JSONObject().put("type", "FALLBACK_RELAY").toString()
 
     /** WebRTC: PC의 Offer에 대한 응답 */
     fun webrtcAnswer(sdp: String): String = JSONObject()

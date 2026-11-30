@@ -155,6 +155,7 @@ class RtcClient(
     // ------------------------------------------------------------------ 데이터 전송
 
     /** SENSOR 전송. 센서 전송 스레드에서 호출된다 */
+    @Synchronized
     override fun send(text: String): Boolean {
         val dc = channel ?: return false
         if (closed || dc.state() != DataChannel.State.OPEN) return false
@@ -164,6 +165,7 @@ class RtcClient(
         return dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
     }
 
+    @Synchronized
     override fun close() {
         if (closed) return
         closed = true
