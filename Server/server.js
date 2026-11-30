@@ -162,13 +162,16 @@ function createServer({ transport = 'p2p', publicBaseUrl = '',
           if (!id) { error(ws, 'ROOM_FULL', '이미 두 플레이어가 입장했습니다.'); return; }
           const autoFallback = transport === 'auto' && m.auto_fallback === true;
           ws.joinId = ++room.joinCounter;
+          ws.gameFeedback = m.game_feedback === true;
           ws.transport = transport === 'auto' ? (autoFallback ? 'p2p' : 'relay') : transport;
           ws.lastButton = 0;
           room.players.set(id, ws); ws.room = room; ws.memberId = id;
           send(ws, { type: 'JOIN_SUCCESS', assigned_id: id, room_pin: room.pin, transport: ws.transport,
-            ice_servers: iceServers, ...(autoFallback ? { auto_fallback: true } : {}) });
+            ice_servers: iceServers, ...(autoFallback ? { auto_fallback: true } : {}),
+            ...(ws.gameFeedback ? { game_feedback: true } : {}) });
           send(room.host, { type: 'PLAYER_JOINED', assigned_id: id, transport: ws.transport,
-            ...(transport === 'auto' ? { join_id: ws.joinId } : {}) });
+            ...(ws.gameFeedback ? { game_feedback: true } : {}),
+            ...(transport === 'auto' || ws.gameFeedback ? { join_id: ws.joinId } : {}) });
         }
         return;
       }
@@ -177,6 +180,16 @@ function createServer({ transport = 'p2p', publicBaseUrl = '',
       const isHost = ws.memberId === 'PC_HOST';
       // A delayed host message can arrive after the same player slot has been reused.
       if (isHost && m.join_id !== undefined && room.players.get(m.target_id)?.joinId !== m.join_id) return;
+      if (m.type === 'GAME_FEEDBACK') {
+        if (!isHost || !protocol.feedback(m)) {
+          error(ws, 'INVALID_MESSAGE', 'PC의 게임 판정 메시지를 확인하세요.'); return;
+        }
+        const player = room.players.get(m.target_id);
+        if (player?.gameFeedback && player.joinId === m.join_id) {
+          send(player, { type: m.type, target_id: m.target_id, event_id: m.event_id, event: m.event });
+        }
+        return;
+      }
       if (m.type === 'FALLBACK_RELAY' && transport === 'auto') {
         const player = isHost ? room.players.get(m.target_id) : ws;
         if (!player || (!isHost && m.target_id !== undefined)) {

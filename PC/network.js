@@ -91,10 +91,10 @@
       emit('onSensorData', peer.id, message.timestamp, message.payload);
     } else { peer.invalid++; error('INVALID_INPUT', '센서 데이터 형식을 확인하세요.', peer.id); }
   }
-  async function addPlayer(id, token, transport, joinId) {
+  async function addPlayer(id, token, transport, joinId, gameFeedback) {
     if (!P.playerId(id) || peers.has(id)) throw new Error('중복 또는 잘못된 플레이어 ID');
     const peer = { id, transport, joinId, state: null, started: false, pc: null, channel: null, pending: [], timer: null,
-      buttonQueue: [], latestButton: 0, appliedButton: 0,
+      gameFeedback, feedbackSeq: 0, buttonQueue: [], latestButton: 0, appliedButton: 0,
       lastSeq: -1, count: 0, missing: 0, invalid: 0, latest: null, lastReceivedAt: null };
     peers.set(id, peer); state(peer, 'joined');
     if (transport === 'relay') { state(peer, 'ready'); return; }
@@ -172,7 +172,7 @@
             if (m.type === 'ROOM_CREATED') {
               clearRoomTimer();
               room = m; pendingReject = null; emit('onRoomCreated', m); resolve(m);
-            } else if (m.type === 'PLAYER_JOINED') await addPlayer(m.assigned_id, token, m.transport ?? room.transport, m.join_id);
+            } else if (m.type === 'PLAYER_JOINED') await addPlayer(m.assigned_id, token, m.transport ?? room.transport, m.join_id, m.game_feedback === true);
             else if (m.type === 'TRANSPORT_CHANGED' && room?.transport === 'auto' && m.transport === 'relay') {
               const peer = peers.get(m.assigned_id);
               if (peer?.transport !== 'p2p') return;
@@ -244,6 +244,18 @@
     }
     return ready.length;
   }
+  function sendFeedback(id, event) {
+    const peer = peers.get(id);
+    if (!peer?.started || !peer.gameFeedback || peer.state === 'disconnected') return;
+    const message = { type: 'GAME_FEEDBACK', target_id: id, event_id: ++peer.feedbackSeq, event };
+    if (!P.feedback(message)) return;
+    if (peer.channel?.readyState === 'open' && peer.channel.bufferedAmount < 65536) {
+      try { peer.channel.send(JSON.stringify(message)); return; }
+      catch { /* The channel closed before send. The room socket can still deliver this event. */ }
+    }
+    try { send({ ...message, join_id: peer.joinId }); }
+    catch (cause) { error('FEEDBACK_UNAVAILABLE', cause.message, id); }
+  }
   function getStats() {
     return [...peers.values()].map(({ id, transport, state, count, missing, invalid, lastSeq, latest, lastReceivedAt }) =>
       ({ id, transport, state, count, missing, invalid, lastSeq, latest, lastReceivedAt }));
@@ -279,5 +291,5 @@
     }
     return result;
   }
-  root.GameNetwork = { createRoom, sendGameStart, endGame, close, getStats, getConnectionStats, consumeButton };
+  root.GameNetwork = { createRoom, sendGameStart, sendFeedback, endGame, close, getStats, getConnectionStats, consumeButton };
 })(globalThis);

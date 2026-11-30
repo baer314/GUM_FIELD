@@ -19,6 +19,7 @@ let started = false, paused = false;
 let autoFallback = false, fallbackPending = false;
 let fallbackTimer = null;
 const events = [];
+const recentFeedback = new Set();
 
 // 센서 상태: 회전축 각도(deg), 공격 가속도, 버튼 상태
 const state = {
@@ -409,6 +410,7 @@ $('zero-btn')?.addEventListener('click', () => {
 
 function leave() {
   session++;
+  recentFeedback.clear();
   clearTimeout(fallbackTimer);
   clearTimeout(timer);
   timer = null;
@@ -485,6 +487,12 @@ function startSending() {
 
 function control(message) {
   if (message?.type === 'GAME_START') startSending();
+  else if (message?.type === 'GAME_FEEDBACK') {
+    if (!GameProtocol.feedback(message) || message.target_id !== id || recentFeedback.has(message.event_id)) return;
+    recentFeedback.add(message.event_id);
+    if (recentFeedback.size > 128) recentFeedback.delete(recentFeedback.values().next().value);
+    log(`판정 #${message.event_id} · ${message.event}`);
+  }
   else status('받을 수 없는 게임 메시지입니다.');
 }
 
@@ -500,7 +508,7 @@ $('join-form').onsubmit = (event) => {
     const socket = ws = new WebSocket(serverUrl);
     const active = () => token === session && ws === socket;
     socket.onopen = () => {
-      if (active()) socket.send(JSON.stringify({ type: 'JOIN_ROOM', client_type: 'CONTROLLER', auto_fallback: true, pin: $('pin').value.trim().toUpperCase() }));
+      if (active()) socket.send(JSON.stringify({ type: 'JOIN_ROOM', client_type: 'CONTROLLER', auto_fallback: true, game_feedback: true, pin: $('pin').value.trim().toUpperCase() }));
     };
     socket.onerror = () => { if (active()) status('서버 연결 오류. 주소를 확인하세요.'); };
     socket.onclose = () => { if (active()) { leave(); status('서버 연결 종료. 다시 입장해 주세요.'); } };
@@ -552,7 +560,7 @@ $('join-form').onsubmit = (event) => {
           if (m.sender_id !== 'PC_HOST') throw new Error('잘못된 ICE 발신자');
           if (pc?.remoteDescription) await pc.addIceCandidate(m.candidate);
           else { if (pending.length >= 128) throw new Error('ICE 후보가 너무 많습니다.'); pending.push(m.candidate); }
-        } else if (m.type === 'GAME_START' && mode === 'relay') control(m);
+        } else if (m.type === 'GAME_FEEDBACK' || (m.type === 'GAME_START' && mode === 'relay')) control(m);
         else if (m.type === 'ERROR') {
           status(`${m.code}: ${m.message}`);
           if (!id || fallbackPending) leave();

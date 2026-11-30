@@ -1675,6 +1675,17 @@
     };
   }
 
+  function notifyPlayers(p1Event, p2Event) {
+    root.GameNetwork?.sendFeedback?.('PLAYER_1', p1Event);
+    root.GameNetwork?.sendFeedback?.('PLAYER_2', p2Event);
+  }
+
+  function notifySetResult(winner) {
+    const result = setState.scores[winner] >= setState.winsRequired ? 'MATCH' : 'SET';
+    const p1Won = winner === 'PLAYER_1';
+    notifyPlayers(result + (p1Won ? '_WIN' : '_LOSS'), result + (p1Won ? '_LOSS' : '_WIN'));
+  }
+
   function resolveCombat(p1, p2) {
     if (!p1 || !p2) return;
 
@@ -1752,6 +1763,7 @@
       if (p1SwordTouchedP2 || p2SwordTouchedP1) {
         const parryMatched = isDefenseAngleMatched(p1, p2) || isDefenseAngleMatched(p2, p1);
         if (parryMatched) {
+          notifyPlayers('PARRY', 'PARRY');
           recordSwordClashEffect(p1.swordCollider, p2.swordCollider);
           setPlayerState(
             p1,
@@ -1774,6 +1786,7 @@
     const p2BlockedByAngle = s1 === PLAYER_STATE.ATTACK && isDefendingState(s2) && isDefenseAngleMatched(p1, p2);
     if (p2BlockedByAngle) {
       if (p1SwordTouchedP2) {
+        notifyPlayers('ATTACK_BLOCKED', 'BLOCK_SUCCESS');
         recordSwordClashEffect(p1.swordCollider, p2.swordCollider);
         setPlayerState(
           p1,
@@ -1790,6 +1803,7 @@
     const p1BlockedByAngle = s2 === PLAYER_STATE.ATTACK && isDefendingState(s1) && isDefenseAngleMatched(p2, p1);
     if (p1BlockedByAngle) {
       if (p2SwordTouchedP1) {
+        notifyPlayers('BLOCK_SUCCESS', 'ATTACK_BLOCKED');
         recordSwordClashEffect(p2.swordCollider, p1.swordCollider);
         setPlayerState(
           p2,
@@ -1807,11 +1821,13 @@
       p1.attackHasHit = true;
       p2.hitImpact = impactOnP2;
       setPlayerState(p2, PLAYER_STATE.HIT, JUDGMENT_DURATION.ATTACK_SUCCESS_HIT);
+      notifyPlayers('HIT_GIVEN', 'HIT_TAKEN');
       setState.balance = Math.min(setState.maxSteps, setState.balance + dmg);
       if (setState.balance >= setState.maxSteps) {
         setState.phase = 'RESULT';
         setState.winner = 'PLAYER_1';
         setState.scores.PLAYER_1 = Math.min(setState.winsRequired, setState.scores.PLAYER_1 + 1);
+        notifySetResult('PLAYER_1');
         setState.resultTimer = setResultDisplaySec;
       }
     }
@@ -1820,11 +1836,13 @@
       p2.attackHasHit = true;
       p1.hitImpact = impactOnP1;
       setPlayerState(p1, PLAYER_STATE.HIT, JUDGMENT_DURATION.ATTACK_SUCCESS_HIT);
+      notifyPlayers('HIT_TAKEN', 'HIT_GIVEN');
       setState.balance = Math.max(-setState.maxSteps, setState.balance - dmg);
       if (setState.balance <= -setState.maxSteps) {
         setState.phase = 'RESULT';
         setState.winner = 'PLAYER_2';
         setState.scores.PLAYER_2 = Math.min(setState.winsRequired, setState.scores.PLAYER_2 + 1);
+        notifySetResult('PLAYER_2');
         setState.resultTimer = setResultDisplaySec;
       }
     }

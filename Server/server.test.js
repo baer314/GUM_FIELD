@@ -45,6 +45,29 @@ async function fixture(t, transport = 'relay', options = {}) {
 const sample = (id, seq = 0) => ({ type: 'SENSOR', sender_id: id, seq, timestamp: Date.now(),
   payload: { rotation_vector: { x: 0, y: 0, z: 0, w: 1 }, acceleration: { x: 1, y: 2, z: 3 }, button: 0 } });
 
+test('feedback uses only the opted-in current membership and accepts only host judgments', async (t) => {
+  const f = await fixture(t, 'auto');
+  const old = await f.join({ game_feedback: true, auto_fallback: true });
+  const oldJoin = await f.host.next();
+  assert.equal(old.joined.game_feedback, true);
+  const legacy = await f.join();
+  const legacyJoin = await f.host.next();
+  await old.close(); await f.host.next();
+  const player = await f.join({ game_feedback: true });
+  const joined = await f.host.next();
+  const event = { type: 'GAME_FEEDBACK', target_id: joined.assigned_id, event_id: 1, event: 'PARRY' };
+  player.send(event);
+  assert.equal((await player.next()).code, 'INVALID_MESSAGE');
+  f.host.send({ ...event, join_id: joined.join_id, event: 'UNKNOWN' });
+  assert.equal((await f.host.next()).code, 'INVALID_MESSAGE');
+  f.host.send({ ...event, join_id: oldJoin.join_id });
+  f.host.send({ ...event, target_id: legacyJoin.assigned_id, join_id: legacyJoin.join_id });
+  f.host.send({ ...event, event_id: 2, join_id: joined.join_id });
+  assert.deepEqual(await player.next(), { ...event, event_id: 2 });
+  await f.host.close();
+  assert.equal((await legacy.next()).type, 'ROOM_CLOSED');
+});
+
 test('auto: opt-in, legacy relay, targeted in-game resume and duplicate fallback', async (t) => {
   const f = await fixture(t, 'auto');
   const direct = await f.join({ auto_fallback: true }), legacy = await f.join();
