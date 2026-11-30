@@ -454,6 +454,7 @@
   }
 
   function setDoubleDamageTime(value) {
+    if (typeof value === 'string' && value.trim() === '') return setDoubleDamageSec;
     const num = Number(value);
     if (Number.isFinite(num) && num >= 0 && num <= 600) {
       setDoubleDamageSec = Number(num.toFixed(2));
@@ -1711,7 +1712,8 @@
   }
 
   function notifySetResult(winner) {
-    const result = setState.scores[winner] >= setState.winsRequired ? 'MATCH' : 'SET';
+    if (setState.scores[winner] >= setState.winsRequired) setState.matchWinner = winner;
+    const result = setState.matchWinner ? 'MATCH' : 'SET';
     const p1Won = winner === 'PLAYER_1';
     notifyPlayers(result + (p1Won ? '_WIN' : '_LOSS'), result + (p1Won ? '_LOSS' : '_WIN'));
   }
@@ -1953,9 +1955,8 @@
     if (setState.resultTimer > 0) {
       setState.resultTimer = Math.max(0, Number((setState.resultTimer - dt).toFixed(4)));
       if (setState.resultTimer <= 0) {
-        if (setState.scores.PLAYER_1 >= setState.winsRequired || setState.scores.PLAYER_2 >= setState.winsRequired) {
+        if (setState.matchWinner) {
           setState.phase = 'MATCH_END';
-          setState.matchWinner = setState.scores.PLAYER_1 >= setState.winsRequired ? 'PLAYER_1' : 'PLAYER_2';
           return;
         }
         setState.lastWinner = setState.winner;

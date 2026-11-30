@@ -48,3 +48,34 @@ test('idle, holding guard, a parry and either player blocking produce only resol
     assert.deepEqual(events, [['PLAYER_1', e1], ['PLAYER_2', e2]]);
   }
 });
+
+test('the final result stays consistent when the win target changes during the result display', () => {
+  const { game, events, one, tick } = match();
+  game.setWinsRequired(1);
+  one.state = 'ATTACK';
+  game.setState.balance = 3;
+  tick();
+  assert.equal(game.setState.matchWinner, 'PLAYER_1');
+  game.setWinsRequired(2);
+  game.updateState(new Map(), 10);
+  assert.equal(game.setState.phase, 'MATCH_END');
+  assert.deepEqual(events.at(-2), ['PLAYER_1', 'MATCH_WIN']);
+  assert.deepEqual(events.at(-1), ['PLAYER_2', 'MATCH_LOSS']);
+  game.restartMatch();
+  assert.equal(game.setState.winsRequired, 2);
+  assert.equal(game.setState.matchWinner, null);
+});
+
+test('fever timing can be edited and persists into a new set', () => {
+  const { game } = match();
+  assert.equal(game.setDoubleDamageTime('5'), 5);
+  assert.equal(game.setDoubleDamageTime(''), 5);
+  assert.equal(game.setDoubleDamageTime('601'), 5);
+  game.updateState(new Map(), 4);
+  assert.equal(game.setState.damageMultiplier, 1);
+  game.updateState(new Map(), 1);
+  assert.equal(game.setState.damageMultiplier, 2);
+  game.resetSetState({ nextSet: true });
+  assert.equal(game.setState.doubleDamageTime, 5);
+  assert.equal(game.setState.damageMultiplier, 1);
+});
