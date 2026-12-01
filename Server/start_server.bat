@@ -10,9 +10,15 @@ if errorlevel 1 (
     exit /b 1
 )
 
-:: 2. IP 주소 입력 받기 (실행 시 매개변수가 없으면 직접 입력 요청)
+:: 2. IP 주소 자동 감지 (매개변수가 있으면 해당 값 우선 사용)
 set "IP_ADDR=%~1"
 if "%IP_ADDR%"=="" (
+    for /f "usebackq delims=" %%i in (`powershell -NoProfile -Command "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1; if ($r) { (Get-NetIPAddress -InterfaceIndex $r.InterfaceIndex -AddressFamily IPv4 | Select-Object -First 1).IPAddress }"`) do set "IP_ADDR=%%i"
+)
+
+:: 자동 감지 실패 시 수동 입력으로 대체
+if "%IP_ADDR%"=="" (
+    echo [안내] IP 주소를 자동으로 찾지 못했습니다. 직접 입력해주세요.
     set /p "IP_ADDR=ip입력 : "
 )
 

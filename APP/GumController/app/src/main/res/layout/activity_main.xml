@@ -264,11 +264,27 @@
             android:gravity="center_horizontal"
             android:orientation="vertical">
 
+            <!-- 게임 피드백 글자 (적중!, 피격, 승리 등). 자리를 차지해 두고 잠깐만 보인다 -->
+            <TextView
+                android:id="@+id/tvFeedback"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:letterSpacing="0.08"
+                android:shadowColor="#48000000"
+                android:shadowDy="4"
+                android:shadowRadius="1"
+                android:textSize="26sp"
+                android:textStyle="bold"
+                android:visibility="invisible"
+                tools:text="적중!"
+                tools:visibility="visible" />
+
             <com.gumfield.controller.ui.OrbView
                 android:id="@+id/orbPlay"
                 android:layout_width="250dp"
                 android:layout_height="250dp"
-                android:layout_marginTop="8dp" />
+                android:layout_marginTop="4dp" />
 
             <TextView
                 android:id="@+id/tvButtonState"

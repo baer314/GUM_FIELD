@@ -38,6 +38,8 @@ attack-arm-extension = 0.65
 defense-sword-offset = 1.2
 # 방어 판정 검 교차 각도 허용치 (90도 +- 도, 0~90)
 defense-angle-threshold = 15
+# 공격 발동 최소 검 선분 길이 (0~2.70)
+attack-min-segment-length = 0.5
 # 방어 판정 최소 검 선분 길이 (0~2.70)
 defense-min-segment-length = 1.0
 # 기절 시 중앙 진입금지 원 반지름
@@ -47,7 +49,7 @@ stun-circle-radius = 0.55
 # 플레이어 간 간격
 player-distance = 3.0
 # 피격 시 1데미지당 밀려나는 거리
-hit-pushback-distance = 0.8
+hit-pushback-distance = 0.7
 # 본인 화면 머리 불투명도 (0~1)
 self-head-opacity = 0.20
 # 팔 불투명도 (0~1)
@@ -70,7 +72,7 @@ camera-height = 1.9
 # --- 공격 판정 각속도 기준값 (rad/s) ---
 ang-vel-thresh-x = 999
 ang-vel-thresh-y = 999
-ang-vel-thresh-z = 5.0
+ang-vel-thresh-z = 10.0
 
 # --- 효과음 개별 볼륨 (%, 0~300) ---
 vol-reset = 100

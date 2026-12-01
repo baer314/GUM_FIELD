@@ -24,6 +24,7 @@
     'attack-arm-extension',
     'defense-sword-offset',
     'defense-angle-threshold',
+    'attack-min-segment-length',
     'defense-min-segment-length',
     'stun-circle-radius',
     'player-distance',
@@ -121,6 +122,9 @@
         </label>
         <label>방어 판정 검 교차 각도 허용치 (90° ± 도, 0~90)
           <input id="defense-angle-threshold" type="number" min="0" max="90" step="1" value="35">
+        </label>
+        <label>공격 발동 최소 검 선분 길이 (0~2.70)
+          <input id="attack-min-segment-length" type="number" min="0" max="2.70" step="0.05" value="0.5">
         </label>
         <label>방어 판정 최소 검 선분 길이 (0~2.70)
           <input id="defense-min-segment-length" type="number" min="0" max="2.70" step="0.05" value="1.0">
@@ -313,6 +317,7 @@
     const p1Dur = Number(p1?.stateDuration || 0).toFixed(2);
     const p2State = p2?.state || 'IDLE';
     const p2Dur = Number(p2?.stateDuration || 0).toFixed(2);
+    const atkMinLen = root.InGameBack?.getAttackMinSegmentLength?.() ?? 0.5;
     const minLen = root.InGameBack?.getDefenseMinSegmentLength?.() ?? 1.0;
     const len1 = Math.hypot(seg1.tip.x - seg1.handle.x, seg1.tip.y - seg1.handle.y).toFixed(2);
     const len2 = Math.hypot(seg2.tip.x - seg2.handle.x, seg2.tip.y - seg2.handle.y).toFixed(2);
@@ -346,8 +351,8 @@
     }
     if ($('frontal-state-p1')) $('frontal-state-p1').textContent = `상태: ${p1State} (${p1Dur}s)`;
     if ($('frontal-state-p2')) $('frontal-state-p2').textContent = `상태: ${p2State} (${p2Dur}s)`;
-    if ($('frontal-len-p1')) $('frontal-len-p1').textContent = `선분길이: ${len1} (방어 ≥ ${Number(minLen).toFixed(2)})`;
-    if ($('frontal-len-p2')) $('frontal-len-p2').textContent = `선분길이: ${len2} (방어 ≥ ${Number(minLen).toFixed(2)})`;
+    if ($('frontal-len-p1')) $('frontal-len-p1').textContent = `선분길이: ${len1} (공격 ≥ ${Number(atkMinLen).toFixed(2)} / 방어 ≥ ${Number(minLen).toFixed(2)})`;
+    if ($('frontal-len-p2')) $('frontal-len-p2').textContent = `선분길이: ${len2} (공격 ≥ ${Number(atkMinLen).toFixed(2)} / 방어 ≥ ${Number(minLen).toFixed(2)})`;
     if ($('frontal-angle-p1')) $('frontal-angle-p1').textContent = angleText;
     if ($('frontal-angle-p2')) $('frontal-angle-p2').textContent = angleText;
   }
@@ -404,6 +409,10 @@
     const defAngle = root.InGameBack?.getDefenseAngleThreshold?.();
     if (defAngle !== undefined && $('defense-angle-threshold')) {
       $('defense-angle-threshold').value = String(defAngle);
+    }
+    const atkMinLen = root.InGameBack?.getAttackMinSegmentLength?.();
+    if (atkMinLen !== undefined && $('attack-min-segment-length')) {
+      $('attack-min-segment-length').value = String(atkMinLen);
     }
     const defMinLen = root.InGameBack?.getDefenseMinSegmentLength?.();
     if (defMinLen !== undefined && $('defense-min-segment-length')) {
@@ -513,6 +522,13 @@
       const nextAngle = Number($('defense-angle-threshold').value);
       if (Number.isFinite(nextAngle) && nextAngle >= 0) {
         root.InGameBack?.setDefenseAngleThreshold?.(nextAngle);
+        renderFrontalSwordHud();
+      }
+    }
+    if ($('attack-min-segment-length')) {
+      const nextAtkMinLen = Number($('attack-min-segment-length').value);
+      if (Number.isFinite(nextAtkMinLen) && nextAtkMinLen >= 0) {
+        root.InGameBack?.setAttackMinSegmentLength?.(nextAtkMinLen);
         renderFrontalSwordHud();
       }
     }
@@ -783,6 +799,7 @@
     if (config['attack-arm-extension'] !== undefined) (root.InGameBack?.setAttackArmExtension || root.InGameFront?.setAttackArmExtension)?.(config['attack-arm-extension']);
     if (config['defense-sword-offset'] !== undefined) (root.InGameBack?.setDefenseSwordOffset || root.InGameFront?.setDefenseSwordOffset)?.(config['defense-sword-offset']);
     if (config['defense-angle-threshold'] !== undefined) root.InGameBack?.setDefenseAngleThreshold?.(config['defense-angle-threshold']);
+    if (config['attack-min-segment-length'] !== undefined) root.InGameBack?.setAttackMinSegmentLength?.(config['attack-min-segment-length']);
     if (config['defense-min-segment-length'] !== undefined) root.InGameBack?.setDefenseMinSegmentLength?.(config['defense-min-segment-length']);
     if (config['stun-circle-radius'] !== undefined) (root.InGameBack?.setStunCircleRadius || root.InGameFront?.setStunCircleRadius)?.(config['stun-circle-radius']);
     if (config['player-distance'] !== undefined) (root.InGameBack?.setPlayerDistance || root.InGameFront?.setPlayerDistance)?.(config['player-distance']);
