@@ -10,7 +10,7 @@ const SENSOR_BUFFER_LIMIT = 1024;
 
 function createServer({ transport = 'p2p', publicBaseUrl = '',
   stunUrl = 'stun:stun.l.google.com:19302', heartbeatMs = 30000 } = {}) {
-  if (!['p2p', 'relay'].includes(transport)) throw new Error('TRANSPORT must be p2p or relay');
+  if (!['p2p', 'relay', 'auto'].includes(transport)) throw new Error('TRANSPORT must be p2p, relay or auto');
   const publicUrl = publicBaseUrl ? new URL(publicBaseUrl) : null;
   if (publicUrl && (!['http:', 'https:'].includes(publicUrl.protocol)
       || publicUrl.username || publicUrl.password)) throw new Error('Invalid PUBLIC_BASE_URL');
@@ -144,14 +144,14 @@ function createServer({ transport = 'p2p', publicBaseUrl = '',
         if (m.type === 'CREATE_ROOM') {
           if (m.client_type !== 'PC_HOST') { error(ws, 'INVALID_MESSAGE', 'PC_HOST가 필요합니다.'); return; }
           const pin = newPin();
-          const room = { pin, host: ws, players: new Map(), pendingSensors: new Map(), onWrite(cause) {
+          const room = { pin, host: ws, joinCounter: 0, players: new Map(), pendingSensors: new Map(), onWrite(cause) {
             if (cause) ws.terminate();
             else flushSensors(room);
           } };
           rooms.set(pin, room); ws.room = room; ws.memberId = 'PC_HOST';
           const qr_data = JSON.stringify({ server_url: endpoint(), pin, transport });
           send(ws, { type: 'ROOM_CREATED', room_pin: pin, qr_data, transport, ice_servers: iceServers,
-            button_events: transport === 'relay' });
+            button_events: transport !== 'p2p' });
         } else {
           if (m.client_type !== 'CONTROLLER' || typeof m.pin !== 'string') {
             error(ws, 'INVALID_MESSAGE', 'CONTROLLER와 pin이 필요합니다.'); return;
@@ -160,22 +160,59 @@ function createServer({ transport = 'p2p', publicBaseUrl = '',
           if (!room) { error(ws, 'INVALID_PIN', '대기방을 찾을 수 없습니다.'); return; }
           const id = ['PLAYER_1', 'PLAYER_2'].find((id) => !room.players.has(id));
           if (!id) { error(ws, 'ROOM_FULL', '이미 두 플레이어가 입장했습니다.'); return; }
+          const autoFallback = transport === 'auto' && m.auto_fallback === true;
+          ws.joinId = ++room.joinCounter;
+          ws.gameFeedback = m.game_feedback === true;
+          ws.transport = transport === 'auto' ? (autoFallback ? 'p2p' : 'relay') : transport;
+          ws.lastButton = 0;
           room.players.set(id, ws); ws.room = room; ws.memberId = id;
-          send(ws, { type: 'JOIN_SUCCESS', assigned_id: id, room_pin: room.pin, transport, ice_servers: iceServers });
-          send(room.host, { type: 'PLAYER_JOINED', assigned_id: id, transport });
+          send(ws, { type: 'JOIN_SUCCESS', assigned_id: id, room_pin: room.pin, transport: ws.transport,
+            ice_servers: iceServers, ...(autoFallback ? { auto_fallback: true } : {}),
+            ...(ws.gameFeedback ? { game_feedback: true } : {}) });
+          send(room.host, { type: 'PLAYER_JOINED', assigned_id: id, transport: ws.transport,
+            ...(ws.gameFeedback ? { game_feedback: true } : {}),
+            ...(transport === 'auto' || ws.gameFeedback ? { join_id: ws.joinId } : {}) });
         }
         return;
       }
       const room = ws.room;
       if (!room) { error(ws, 'NOT_JOINED', '먼저 방에 입장하세요.'); return; }
       const isHost = ws.memberId === 'PC_HOST';
+      // A delayed host message can arrive after the same player slot has been reused.
+      if (isHost && m.join_id !== undefined && room.players.get(m.target_id)?.joinId !== m.join_id) return;
+      if (m.type === 'GAME_FEEDBACK') {
+        if (!isHost || !protocol.feedback(m)) {
+          error(ws, 'INVALID_MESSAGE', 'PC의 게임 판정 메시지를 확인하세요.'); return;
+        }
+        const player = room.players.get(m.target_id);
+        if (player?.gameFeedback && player.joinId === m.join_id) {
+          send(player, { type: m.type, target_id: m.target_id, event_id: m.event_id, event: m.event });
+        }
+        return;
+      }
+      if (m.type === 'FALLBACK_RELAY' && transport === 'auto') {
+        const player = isHost ? room.players.get(m.target_id) : ws;
+        if (!player || (!isHost && m.target_id !== undefined)) {
+          error(ws, 'INVALID_TARGET', '중계로 전환할 플레이어를 확인하세요.'); return;
+        }
+        if (player.transport === 'relay') return;
+        player.transport = 'relay';
+        // A button may have changed on the direct channel before the switch.
+        player.lastButton = null;
+        const changed = { type: 'TRANSPORT_CHANGED', assigned_id: player.memberId, transport: 'relay' };
+        send(room.host, changed);
+        send(player, changed);
+        if (player.gameStarted) send(player, { type: 'GAME_START' });
+        return;
+      }
       if (['WEBRTC_OFFER', 'WEBRTC_ANSWER', 'WEBRTC_ICE_CANDIDATE'].includes(m.type)) {
-        if (transport !== 'p2p') { error(ws, 'WRONG_TRANSPORT', '서버 중계 모드입니다.'); return; }
+        if (transport === 'relay') { error(ws, 'WRONG_TRANSPORT', '서버 중계 모드입니다.'); return; }
         const target = isHost ? room.players.get(m.target_id) : m.target_id === 'PC_HOST' && room.host;
         if (!target || (m.type === 'WEBRTC_OFFER' && !isHost)
             || (m.type === 'WEBRTC_ANSWER' && isHost)) {
           error(ws, 'INVALID_TARGET', '연결 대상을 확인하세요.'); return;
         }
+        if ((isHost ? target : ws).transport !== 'p2p') return;
         if (m.type === 'WEBRTC_ICE_CANDIDATE') {
           const c = m.candidate;
           if (!c || typeof c.candidate !== 'string' || c.candidate.length > 8192
@@ -190,9 +227,23 @@ function createServer({ transport = 'p2p', publicBaseUrl = '',
           ...(m.type === 'WEBRTC_ICE_CANDIDATE' ? { candidate: m.candidate } : { sdp: m.sdp }) });
         return;
       }
-      if (transport !== 'relay') { error(ws, 'WRONG_TRANSPORT', '게임 입력은 DataChannel로 보내세요.'); return; }
-      if (m.type === 'GAME_START' && isHost) {
-        for (const player of room.players.values()) send(player, { type: 'GAME_START' });
+      if (transport === 'p2p' || (!isHost && ws.transport !== 'relay')) {
+        error(ws, 'WRONG_TRANSPORT', '게임 입력은 DataChannel로 보내세요.'); return;
+      }
+      if (m.type === 'GAME_START' && isHost && m.target_id === undefined) {
+        for (const player of room.players.values()) {
+          player.gameStarted = true;
+          if (player.transport === 'relay') send(player, { type: 'GAME_START' });
+        }
+      } else if (m.type === 'GAME_STOP' && isHost) {
+        for (const player of room.players.values()) player.gameStarted = false;
+      } else if (m.type === 'RESUME_PLAYER' && isHost) {
+        const player = room.players.get(m.target_id);
+        if (!player) { error(ws, 'INVALID_TARGET', '복귀할 플레이어를 확인하세요.'); return; }
+        if (!player.gameStarted) {
+          player.gameStarted = true;
+          if (player.transport === 'relay') send(player, { type: 'GAME_START' });
+        }
       } else if (!isHost && protocol.sensor(m)) {
         if (m.sender_id !== ws.memberId) { error(ws, 'INVALID_SENDER', '할당된 플레이어 ID를 사용하세요.'); return; }
         if (m.seq !== undefined) {
@@ -201,7 +252,7 @@ function createServer({ transport = 'p2p', publicBaseUrl = '',
           ws.lastSensorSeq = m.seq;
         }
         const { button } = m.payload;
-        if (button !== (ws.lastButton ?? 0)) {
+        if (button !== ws.lastButton) {
           // Button transitions bypass the latest-only sensor queue on the same ordered connection.
           if (!send(room.host, { type: 'BUTTON_CHANGE', sender_id: ws.memberId, button })) return;
           ws.lastButton = button;
@@ -248,12 +299,13 @@ function createServer({ transport = 'p2p', publicBaseUrl = '',
 
 if (require.main === module) {
   try {
-    const app = createServer({ transport: process.env.TRANSPORT || 'p2p',
+    const transport = process.env.TRANSPORT || 'auto';
+    const app = createServer({ transport,
       publicBaseUrl: process.env.PUBLIC_BASE_URL || '',
       stunUrl: process.env.STUN_URL === undefined ? 'stun:stun.l.google.com:19302' : process.env.STUN_URL });
     app.server.on('error', (error) => { console.error(error.message); process.exitCode = 1; app.close(); });
     app.server.listen(Number(process.env.PORT || 8080), process.env.HOST || '127.0.0.1', () => {
-      console.log(`GUM transport: ${process.env.TRANSPORT || 'p2p'} — http://127.0.0.1:${app.server.address().port}`);
+      console.log(`GUM transport: ${transport} — http://127.0.0.1:${app.server.address().port}`);
       if (process.env.PUBLIC_BASE_URL) console.log(`Public: ${new URL(process.env.PUBLIC_BASE_URL).origin}`);
     });
     for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.close());

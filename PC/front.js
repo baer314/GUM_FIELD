@@ -186,7 +186,8 @@
     if ($('pin')) $('pin').textContent = room.room_pin;
     if ($('qr-data')) $('qr-data').value = room.qr_data;
     if ($('qr-screen')) $('qr-screen').innerHTML = renderQrSvg(room.qr_data);
-    if ($('room-status')) $('room-status').textContent = `입장 대기 · ${room.transport === 'p2p' ? '직접 연결' : '서버 중계'}`;
+    const modes = { auto: '직접 연결 우선 · 실패 시 서버 중계', p2p: '직접 연결', relay: '서버 중계' };
+    if ($('room-status')) $('room-status').textContent = `입장 대기 · ${modes[room.transport]}`;
     if ($('controller-link')) {
       $('controller-link').href = controllerHref;
       $('controller-link').hidden = false;
