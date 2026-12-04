@@ -35,15 +35,107 @@ async function fixture(t, transport = 'relay', options = {}) {
   host.send({ type: 'CREATE_ROOM', client_type: 'PC_HOST' });
   const room = await host.next();
   assert.equal(room.type, 'ROOM_CREATED');
-  async function join() {
+  async function join(capabilities = {}) {
     const player = await client();
-    player.send({ type: 'JOIN_ROOM', client_type: 'CONTROLLER', pin: room.room_pin });
+    player.send({ type: 'JOIN_ROOM', client_type: 'CONTROLLER', pin: room.room_pin, ...capabilities });
     player.joined = await player.next(); return player;
   }
   return { app, base, host, room, client, join };
 }
 const sample = (id, seq = 0) => ({ type: 'SENSOR', sender_id: id, seq, timestamp: Date.now(),
   payload: { rotation_vector: { x: 0, y: 0, z: 0, w: 1 }, acceleration: { x: 1, y: 2, z: 3 }, button: 0 } });
+
+test('feedback uses only the opted-in current membership and accepts only host judgments', async (t) => {
+  const f = await fixture(t, 'auto');
+  const old = await f.join({ game_feedback: true, auto_fallback: true });
+  const oldJoin = await f.host.next();
+  assert.equal(old.joined.game_feedback, true);
+  const legacy = await f.join();
+  const legacyJoin = await f.host.next();
+  await old.close(); await f.host.next();
+  const player = await f.join({ game_feedback: true });
+  const joined = await f.host.next();
+  const event = { type: 'GAME_FEEDBACK', target_id: joined.assigned_id, event_id: 1, event: 'PARRY' };
+  player.send(event);
+  assert.equal((await player.next()).code, 'INVALID_MESSAGE');
+  f.host.send({ ...event, join_id: joined.join_id, event: 'UNKNOWN' });
+  assert.equal((await f.host.next()).code, 'INVALID_MESSAGE');
+  f.host.send({ ...event, join_id: oldJoin.join_id });
+  f.host.send({ ...event, target_id: legacyJoin.assigned_id, join_id: legacyJoin.join_id });
+  f.host.send({ ...event, event_id: 2, join_id: joined.join_id });
+  assert.deepEqual(await player.next(), { ...event, event_id: 2 });
+  await f.host.close();
+  assert.equal((await legacy.next()).type, 'ROOM_CLOSED');
+});
+
+test('auto: opt-in, legacy relay, targeted in-game resume and duplicate fallback', async (t) => {
+  const f = await fixture(t, 'auto');
+  const direct = await f.join({ auto_fallback: true }), legacy = await f.join();
+  assert.equal(direct.joined.auto_fallback, true);
+  assert.equal(direct.joined.transport, 'p2p');
+  assert.equal(legacy.joined.transport, 'relay');
+  assert.equal((await f.host.next()).transport, 'p2p');
+  assert.equal((await f.host.next()).transport, 'relay');
+  f.host.send({ type: 'GAME_START' });
+  assert.equal((await legacy.next()).type, 'GAME_START');
+  direct.send({ type: 'FALLBACK_RELAY' });
+  const changed = { type: 'TRANSPORT_CHANGED', assigned_id: direct.joined.assigned_id, transport: 'relay' };
+  assert.deepEqual(await f.host.next(), changed);
+  assert.deepEqual(await direct.next(), changed);
+  assert.equal((await direct.next()).type, 'GAME_START');
+  f.host.send({ type: 'FALLBACK_RELAY', target_id: direct.joined.assigned_id });
+  await waitForPriorFrames(f.host);
+  direct.send(sample(direct.joined.assigned_id, 42));
+  assert.deepEqual(await f.host.next(), { type: 'BUTTON_CHANGE', sender_id: direct.joined.assigned_id, button: 0 });
+  assert.equal((await f.host.next()).seq, 42);
+  await f.host.close();
+  assert.equal((await direct.next()).type, 'ROOM_CLOSED');
+  assert.equal((await legacy.next()).type, 'ROOM_CLOSED');
+});
+
+test('auto: alternate rejoining players without restarting their partner', async (t) => {
+  const f = await fixture(t, 'auto');
+  const players = [await f.join(), await f.join()];
+  await f.host.next(); await f.host.next();
+  f.host.send({ type: 'GAME_START' });
+  for (const player of players) assert.equal((await player.next()).type, 'GAME_START');
+  for (const index of [0, 1, 0, 1]) {
+    await players[index].close();
+    const id = 'PLAYER_' + (index + 1);
+    assert.equal((await f.host.next()).assigned_id, id);
+    players[index] = await f.join({ auto_fallback: true });
+    assert.equal((await f.host.next()).assigned_id, id);
+    players[index].send({ type: 'FALLBACK_RELAY' });
+    assert.equal((await f.host.next()).type, 'TRANSPORT_CHANGED');
+    assert.equal((await players[index].next()).type, 'TRANSPORT_CHANGED');
+    f.host.send({ type: 'RESUME_PLAYER', target_id: id });
+    assert.equal((await players[index].next()).type, 'GAME_START');
+    f.host.send({ type: 'RESUME_PLAYER', target_id: id });
+  }
+  f.host.send({ type: 'RESUME_PLAYER', target_id: 'PLAYER_3' });
+  assert.equal((await f.host.next()).code, 'INVALID_TARGET');
+  await f.host.close();
+  for (const player of players) assert.equal((await player.next()).type, 'ROOM_CLOSED');
+});
+
+test('auto: stale requests cannot switch a rejoined slot and a lobby fallback waits for start', async (t) => {
+  const f = await fixture(t, 'auto');
+  const first = await f.join({ auto_fallback: true });
+  const oldJoin = await f.host.next();
+  await first.close(); await f.host.next();
+  const player = await f.join({ auto_fallback: true });
+  const joined = await f.host.next();
+  assert.notEqual(joined.join_id, oldJoin.join_id);
+  f.host.send({ type: 'FALLBACK_RELAY', target_id: joined.assigned_id, join_id: oldJoin.join_id });
+  f.host.send({ type: 'RESUME_PLAYER', target_id: joined.assigned_id, join_id: joined.join_id });
+  f.host.send({ type: 'GAME_STOP' });
+  await waitForPriorFrames(f.host);
+  player.send({ type: 'FALLBACK_RELAY' });
+  assert.equal((await f.host.next()).type, 'TRANSPORT_CHANGED');
+  assert.equal((await player.next()).type, 'TRANSPORT_CHANGED');
+  await f.host.close();
+  assert.equal((await player.next()).type, 'ROOM_CLOSED');
+});
 
 test('rooms: two players, rejection, leave/rejoin, host cleanup', async (t) => {
   const f = await fixture(t);
@@ -271,7 +363,7 @@ test('HTTP allowlist and explicit public QR address', async (t) => {
     assert.equal((await fetch(f.base + file)).status, 404, file);
   }
   assert.equal((await fetch(f.base, { method: 'POST' })).status, 405);
-  assert.throws(() => createServer({ transport: 'auto' }));
+  assert.throws(() => createServer({ transport: 'unknown' }));
   assert.throws(() => createServer({ publicBaseUrl: 'file:///C:/Windows' }));
 });
 

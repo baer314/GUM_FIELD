@@ -16,7 +16,10 @@ try {
 let ws = null, pc = null, channel = null, timer = null, session = 0;
 let id = null, mode = null, iceServers = [], pending = [], seq = 0, sent = 0, skipped = 0;
 let started = false, paused = false;
+let autoFallback = false, fallbackPending = false;
+let fallbackTimer = null;
 const events = [];
+const recentFeedback = new Set();
 
 // 센서 상태: 회전축 각도(deg), 공격 가속도, 버튼 상태
 const state = {
@@ -407,9 +410,12 @@ $('zero-btn')?.addEventListener('click', () => {
 
 function leave() {
   session++;
+  recentFeedback.clear();
+  clearTimeout(fallbackTimer);
   clearTimeout(timer);
   timer = null;
   started = false;
+  autoFallback = fallbackPending = false;
   paused = false;
   if ($('pause')) $('pause').textContent = '시험 송신 일시정지';
   const oldWs = ws, oldPc = pc, oldChannel = channel;
@@ -435,6 +441,18 @@ function stopSending() {
   started = false;
 }
 
+function directFailed(reason) {
+  if (!autoFallback) { stopSending(); status(reason); return; }
+  if (fallbackPending || mode !== 'p2p') return;
+  stopSending();
+  fallbackPending = true;
+  status('서버 중계로 전환 중');
+  try {
+    ws.send(JSON.stringify({ type: 'FALLBACK_RELAY' }));
+    fallbackTimer = setTimeout(() => { leave(); status('중계 전환 응답 시간이 초과되었습니다. 다시 입장하세요.'); }, 5000);
+  } catch { leave(); status('서버 연결이 끊어졌습니다. 다시 입장하세요.'); }
+}
+
 function startSending() {
   if (started) return;
   const rate = Number($('rate').value);
@@ -448,7 +466,7 @@ function startSending() {
   let next = performance.now() + tick;
   const transmit = () => {
     if (!started) return;
-    if (!paused) {
+    if (!paused && !fallbackPending) {
       const m = {
         type: 'SENSOR',
         sender_id: id,
@@ -469,6 +487,12 @@ function startSending() {
 
 function control(message) {
   if (message?.type === 'GAME_START') startSending();
+  else if (message?.type === 'GAME_FEEDBACK') {
+    if (!GameProtocol.feedback(message) || message.target_id !== id || recentFeedback.has(message.event_id)) return;
+    recentFeedback.add(message.event_id);
+    if (recentFeedback.size > 128) recentFeedback.delete(recentFeedback.values().next().value);
+    log(`판정 #${message.event_id} · ${message.event}`);
+  }
   else status('받을 수 없는 게임 메시지입니다.');
 }
 
@@ -484,7 +508,7 @@ $('join-form').onsubmit = (event) => {
     const socket = ws = new WebSocket(serverUrl);
     const active = () => token === session && ws === socket;
     socket.onopen = () => {
-      if (active()) socket.send(JSON.stringify({ type: 'JOIN_ROOM', client_type: 'CONTROLLER', pin: $('pin').value.trim().toUpperCase() }));
+      if (active()) socket.send(JSON.stringify({ type: 'JOIN_ROOM', client_type: 'CONTROLLER', auto_fallback: true, game_feedback: true, pin: $('pin').value.trim().toUpperCase() }));
     };
     socket.onerror = () => { if (active()) status('서버 연결 오류. 주소를 확인하세요.'); };
     socket.onclose = () => { if (active()) { leave(); status('서버 연결 종료. 다시 입장해 주세요.'); } };
@@ -495,41 +519,57 @@ $('join-form').onsubmit = (event) => {
         if (!m) throw new Error('서버 메시지 형식 오류');
         if (m.type === 'JOIN_SUCCESS') {
           id = m.assigned_id; mode = m.transport; iceServers = m.ice_servers;
+          autoFallback = m.auto_fallback === true;
           $('player').textContent = id;
           status(mode === 'relay' ? '서버 중계 준비 완료 · PC의 시작 신호 대기' : '입장 완료 · 직접 연결 대기');
+        } else if (m.type === 'TRANSPORT_CHANGED' && autoFallback && m.assigned_id === id && mode === 'p2p' && m.transport === 'relay') {
+          clearTimeout(fallbackTimer);
+          stopSending();
+          mode = 'relay'; fallbackPending = false;
+          channel?.close(); pc?.close();
+          channel = pc = null; pending = [];
+          status('서버 중계 준비 완료 · PC의 시작 신호 대기');
         } else if (m.type === 'WEBRTC_OFFER') {
+          if (mode !== 'p2p' || fallbackPending) return;
           if (pc || mode !== 'p2p' || m.sender_id !== 'PC_HOST' || m.target_id !== id) throw new Error('잘못된 연결 제안');
           const peer = pc = new RTCPeerConnection({ iceServers });
+          const directActive = () => active() && mode === 'p2p' && !fallbackPending && pc === peer;
           peer.onicecandidate = ({ candidate }) => {
-            if (candidate && active()) socket.send(JSON.stringify({ type: 'WEBRTC_ICE_CANDIDATE', target_id: 'PC_HOST', candidate: candidate.toJSON() }));
+            if (candidate && directActive()) socket.send(JSON.stringify({ type: 'WEBRTC_ICE_CANDIDATE', target_id: 'PC_HOST', candidate: candidate.toJSON() }));
           };
           peer.onconnectionstatechange = () => {
-            if (active() && ['failed', 'disconnected', 'closed'].includes(peer.connectionState)) {
-              stopSending(); status(`직접 연결 ${peer.connectionState}. 나간 뒤 다시 입장하세요.`);
+            if (directActive() && ['failed', 'disconnected', 'closed'].includes(peer.connectionState)) {
+              directFailed(`직접 연결 ${peer.connectionState}. 나간 뒤 다시 입장하세요.`);
             }
           };
           peer.ondatachannel = ({ channel: incoming }) => {
-            if (!active() || incoming.label !== 'game' || channel) { incoming.close(); return; }
+            if (!directActive() || incoming.label !== 'game' || channel) { incoming.close(); return; }
             channel = incoming;
-            channel.onopen = () => { if (active()) status('직접 연결 준비 완료 · PC의 시작 신호 대기'); };
-            channel.onmessage = ({ data }) => { if (active()) control(GameProtocol.parse(data)); };
-            channel.onclose = () => { if (active()) { stopSending(); status('직접 연결 종료. 다시 입장하세요.'); } };
-            channel.onerror = () => { if (active()) { stopSending(); status('DataChannel 오류'); } };
+            channel.onopen = () => { if (directActive()) status('직접 연결 준비 완료 · PC의 시작 신호 대기'); };
+            channel.onmessage = ({ data }) => { if (directActive()) control(GameProtocol.parse(data)); };
+            channel.onclose = () => { if (directActive()) directFailed('직접 연결 종료. 다시 입장하세요.'); };
+            channel.onerror = () => { if (directActive()) directFailed('DataChannel 오류'); };
           };
           await peer.setRemoteDescription({ type: 'offer', sdp: m.sdp });
-          while (pending.length && active()) await peer.addIceCandidate(pending.shift());
+          while (pending.length && directActive()) await peer.addIceCandidate(pending.shift());
+          if (!directActive()) return;
           await peer.setLocalDescription(await peer.createAnswer());
-          if (active()) socket.send(JSON.stringify({ type: 'WEBRTC_ANSWER', target_id: 'PC_HOST', sdp: peer.localDescription.sdp }));
+          if (directActive()) socket.send(JSON.stringify({ type: 'WEBRTC_ANSWER', target_id: 'PC_HOST', sdp: peer.localDescription.sdp }));
         } else if (m.type === 'WEBRTC_ICE_CANDIDATE') {
+          if (mode !== 'p2p' || fallbackPending) return;
           if (m.sender_id !== 'PC_HOST') throw new Error('잘못된 ICE 발신자');
           if (pc?.remoteDescription) await pc.addIceCandidate(m.candidate);
           else { if (pending.length >= 128) throw new Error('ICE 후보가 너무 많습니다.'); pending.push(m.candidate); }
-        } else if (m.type === 'GAME_START' && mode === 'relay') control(m);
+        } else if (m.type === 'GAME_FEEDBACK' || (m.type === 'GAME_START' && mode === 'relay')) control(m);
         else if (m.type === 'ERROR') {
           status(`${m.code}: ${m.message}`);
-          if (!id) { leave(); }
+          if (!id || fallbackPending) leave();
         } else if (m.type === 'ROOM_CLOSED') { leave(); status('PC가 방을 닫았습니다.'); }
-      } catch (error) { if (active()) { stopSending(); status(error.message); } }
+      } catch (error) {
+        if (!active()) return;
+        if (m?.type?.startsWith('WEBRTC_')) { if (mode === 'p2p') directFailed(error.message); }
+        else { stopSending(); status(error.message); }
+      }
     };
   } catch (error) { leave(); status(error.message); }
 };

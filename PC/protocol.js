@@ -22,7 +22,13 @@
       && [0, 1, 2].includes(m.payload.button);
   }
 
-  const api = { parse, sensor, playerId };
+  const feedbackEvents = new Set(['HIT_GIVEN', 'HIT_TAKEN', 'BLOCK_SUCCESS', 'ATTACK_BLOCKED',
+    'PARRY', 'SET_WIN', 'SET_LOSS', 'MATCH_WIN', 'MATCH_LOSS']);
+  function feedback(m) {
+    return record(m) && m.type === 'GAME_FEEDBACK' && playerId(m.target_id)
+      && Number.isSafeInteger(m.event_id) && m.event_id > 0 && feedbackEvents.has(m.event);
+  }
+  const api = { parse, sensor, playerId, feedback };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.GameProtocol = api;
 })(globalThis);

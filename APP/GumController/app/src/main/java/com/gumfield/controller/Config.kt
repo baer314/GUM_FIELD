@@ -23,4 +23,7 @@ object Config {
 
     /** p2p 모드에서 입장 후 이 시간 안에 DataChannel이 안 열리면 실패로 처리 */
     const val P2P_CONNECT_TIMEOUT_MS = 15_000L
+
+    /** FALLBACK_RELAY를 보낸 뒤 서버의 TRANSPORT_CHANGED를 기다리는 시간. 넘으면 방을 나간다 */
+    const val FALLBACK_ACK_TIMEOUT_MS = 5_000L
 }

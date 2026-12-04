@@ -469,6 +469,7 @@
   }
 
   function setDoubleDamageTime(value) {
+    if (typeof value === 'string' && value.trim() === '') return setDoubleDamageSec;
     const num = Number(value);
     if (Number.isFinite(num) && num >= 0 && num <= 600) {
       setDoubleDamageSec = Number(num.toFixed(2));
@@ -1778,6 +1779,18 @@
     };
   }
 
+  function notifyPlayers(p1Event, p2Event) {
+    root.GameNetwork?.sendFeedback?.('PLAYER_1', p1Event);
+    root.GameNetwork?.sendFeedback?.('PLAYER_2', p2Event);
+  }
+
+  function notifySetResult(winner) {
+    if (setState.scores[winner] >= setState.winsRequired) setState.matchWinner = winner;
+    const result = setState.matchWinner ? 'MATCH' : 'SET';
+    const p1Won = winner === 'PLAYER_1';
+    notifyPlayers(result + (p1Won ? '_WIN' : '_LOSS'), result + (p1Won ? '_LOSS' : '_WIN'));
+  }
+
   function resolveCombat(p1, p2) {
     if (!p1 || !p2) return;
 
@@ -1855,6 +1868,7 @@
       if (p1SwordTouchedP2 || p2SwordTouchedP1) {
         const parryMatched = isDefenseAngleMatched(p1, p2) || isDefenseAngleMatched(p2, p1);
         if (parryMatched) {
+          notifyPlayers('PARRY', 'PARRY');
           recordSwordClashEffect(p1.swordCollider, p2.swordCollider);
           setPlayerState(
             p1,
@@ -1877,6 +1891,7 @@
     const p2BlockedByAngle = s1 === PLAYER_STATE.ATTACK && isDefendingState(s2) && isDefenseAngleMatched(p1, p2);
     if (p2BlockedByAngle) {
       if (p1SwordTouchedP2) {
+        notifyPlayers('ATTACK_BLOCKED', 'BLOCK_SUCCESS');
         recordSwordClashEffect(p1.swordCollider, p2.swordCollider);
         setPlayerState(
           p1,
@@ -1893,6 +1908,7 @@
     const p1BlockedByAngle = s2 === PLAYER_STATE.ATTACK && isDefendingState(s1) && isDefenseAngleMatched(p2, p1);
     if (p1BlockedByAngle) {
       if (p2SwordTouchedP1) {
+        notifyPlayers('BLOCK_SUCCESS', 'ATTACK_BLOCKED');
         recordSwordClashEffect(p2.swordCollider, p1.swordCollider);
         setPlayerState(
           p2,
@@ -1910,11 +1926,13 @@
       p1.attackHasHit = true;
       p2.hitImpact = impactOnP2;
       setPlayerState(p2, PLAYER_STATE.HIT, JUDGMENT_DURATION.ATTACK_SUCCESS_HIT);
+      notifyPlayers('HIT_GIVEN', 'HIT_TAKEN');
       setState.balance = Math.min(setState.maxSteps, setState.balance + dmg);
       if (setState.balance >= setState.maxSteps) {
         setState.phase = 'RESULT';
         setState.winner = 'PLAYER_1';
         setState.scores.PLAYER_1 = Math.min(setState.winsRequired, setState.scores.PLAYER_1 + 1);
+        notifySetResult('PLAYER_1');
         setState.resultTimer = setResultDisplaySec;
       }
     }
@@ -1923,11 +1941,13 @@
       p2.attackHasHit = true;
       p1.hitImpact = impactOnP1;
       setPlayerState(p1, PLAYER_STATE.HIT, JUDGMENT_DURATION.ATTACK_SUCCESS_HIT);
+      notifyPlayers('HIT_TAKEN', 'HIT_GIVEN');
       setState.balance = Math.max(-setState.maxSteps, setState.balance - dmg);
       if (setState.balance <= -setState.maxSteps) {
         setState.phase = 'RESULT';
         setState.winner = 'PLAYER_2';
         setState.scores.PLAYER_2 = Math.min(setState.winsRequired, setState.scores.PLAYER_2 + 1);
+        notifySetResult('PLAYER_2');
         setState.resultTimer = setResultDisplaySec;
       }
     }
@@ -2008,9 +2028,8 @@
     if (setState.resultTimer > 0) {
       setState.resultTimer = Math.max(0, Number((setState.resultTimer - dt).toFixed(4)));
       if (setState.resultTimer <= 0) {
-        if (setState.scores.PLAYER_1 >= setState.winsRequired || setState.scores.PLAYER_2 >= setState.winsRequired) {
+        if (setState.matchWinner) {
           setState.phase = 'MATCH_END';
-          setState.matchWinner = setState.scores.PLAYER_1 >= setState.winsRequired ? 'PLAYER_1' : 'PLAYER_2';
           return;
         }
         setState.lastWinner = setState.winner;
@@ -2144,13 +2163,13 @@
     }
   }
 
-  function start(players = [], rates = new Map()) {
+  function start(players = [], rates = new Map(), onBackToLobby) {
     active = true;
     paused = false;
     currentPlayers = players;
     currentRates = rates;
     resetSetState();
-    root.InGameFront?.start(() => stop());
+    root.InGameFront?.start(() => { stop(); onBackToLobby?.(); });
     tick();
     startLoop();
   }

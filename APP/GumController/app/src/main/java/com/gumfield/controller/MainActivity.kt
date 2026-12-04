@@ -22,6 +22,7 @@ import com.gumfield.controller.databinding.ActivityMainBinding
 import com.gumfield.controller.net.JoinInfo
 import com.gumfield.controller.net.Packet
 import com.gumfield.controller.net.RtcClient
+import com.gumfield.controller.net.Transport
 import com.gumfield.controller.net.WsClient
 import com.gumfield.controller.sensor.SensorSampler
 import com.gumfield.controller.sensor.SensorStreamer
@@ -52,10 +53,14 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
     private lateinit var streamer: SensorStreamer
 
     private var screen = Screen.CONNECT
+    // onResume ~ onPause 사이인지. 이때만 SENSOR를 보낸다
+    private var resumed = false
     // WebRTC 스레드에서도 읽으므로 @Volatile
     @Volatile private var ws: WsClient? = null
     private var rtc: RtcClient? = null
     private var transportMode = Packet.TRANSPORT_RELAY
+    private var autoFallback = false
+    private var fallbackPending = false
     private var iceServers: List<String> = emptyList()
     private var playerId: String? = null
     private var lastErrorToastMs = 0L
@@ -72,6 +77,11 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
             refreshSensorText()
             ui.postDelayed(this, 100)
         }
+    }
+
+    /** FALLBACK_RELAY를 보낸 뒤 서버가 제한 시간 안에 TRANSPORT_CHANGED로 답하지 않으면 방을 나간다 */
+    private val fallbackTimeout = Runnable {
+        if (fallbackPending) leave("서버 중계 전환 실패: 서버 응답이 없습니다")
     }
 
     private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
@@ -101,6 +111,15 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
             if (actionId == EditorInfo.IME_ACTION_GO) { joinFromInput(); true } else false
         }
         binding.btnSensorTest.setOnClickListener { hideKeyboard(); startSensorTest() }
+        // 센서 테스트 모드에서 가운데 그림을 길게 누르면 피드백(진동·글자)을 하나씩 미리 볼 수 있다
+        binding.orbPlay.setOnLongClickListener {
+            if (!testMode) return@setOnLongClickListener false
+            val event = PREVIEW_EVENTS[previewIndex % PREVIEW_EVENTS.size]
+            previewIndex++
+            // event_id 없이 보내서 중복 제거에 걸리지 않게 한다
+            onGameFeedback(JSONObject().put("type", Packet.GAME_FEEDBACK).put("target_id", playerId).put("event", event))
+            true
+        }
         binding.btnLeaveWaiting.setOnClickListener { leave("나갔습니다") }
         binding.btnLeavePlaying.setOnClickListener { leave("나갔습니다") }
 
@@ -118,17 +137,29 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         sampler.start()
         ui.post(refreshTask)
+        // 게임 중에 백그라운드로 갔다가 돌아온 경우 전송을 다시 시작한다
+        if (gameScreen() && !streamer.isRunning) startStreaming()
     }
 
     override fun onPause() {
         super.onPause()
+        resumed = false
         sampler.stop()
         ui.removeCallbacks(refreshTask)
+        // 센서가 해제되면 자세값이 멈추므로, 멈춘 값을 계속 보내지 않도록 전송도 멈춘다.
+        // 볼륨 키를 누른 채로 나간 경우를 대비해 버튼 상태도 초기화한다
+        streamer.stop()
+        volumeUpHeld = false
+        volumeDownHeld = false
     }
 
     override fun onDestroy() {
+        ui.removeCallbacks(fallbackTimeout)
+        ui.removeCallbacksAndMessages(FEEDBACK_TOKEN)
+        ui.removeCallbacks(hideFeedback)
         streamer.stop()
         rtc?.close()
         ws?.close()
@@ -201,7 +232,9 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
         if (type != Packet.WEBRTC_ICE_CANDIDATE) Log.d(TAG, "WS 수신: $json")
         when (type) {
             Packet.JOIN_SUCCESS -> onJoined(json)
-            Packet.GAME_START -> startGame() // relay 모드에서만 이 경로로 온다
+            Packet.GAME_START -> if (!isP2p()) startGame()
+            Packet.TRANSPORT_CHANGED -> onTransportChanged(json)
+            Packet.GAME_FEEDBACK -> onGameFeedback(json) // relay 모드
             Packet.WEBRTC_OFFER -> onOffer(json)
             Packet.WEBRTC_ICE_CANDIDATE -> rtc?.handleRemoteCandidate(json.optJSONObject("candidate"))
             Packet.ERROR -> onServerError(json)
@@ -210,9 +243,36 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
         }
     }
 
+    /**
+     * 서버가 이 플레이어를 서버 중계(relay)로 전환했다는 알림. 앱이 요청했거나 PC가 대신 요청한 경우 모두 온다.
+     * 게임 중이면 seq를 이어서 바로 WebSocket으로 보낸다. 서버가 GAME_START를 다시 보내도 startGame()에서 무시한다.
+     * 시작 전이면 WebSocket으로 오는 GAME_START를 기다린다.
+     */
+    private fun onTransportChanged(json: JSONObject) {
+        if (!autoFallback || !isP2p() || json.optString("assigned_id") != playerId ||
+            json.optString("transport") != Packet.TRANSPORT_RELAY) return
+        ui.removeCallbacks(fallbackTimeout)
+        transportMode = Packet.TRANSPORT_RELAY
+        fallbackPending = false
+        rtc?.close()
+        rtc = null
+        binding.tvWaitingNote.text = "서버 중계 연결됨"
+        // 이전 통로(RTC)로 보내던 전송을 멈추고, 게임 중이면 WebSocket으로 다시 시작한다.
+        // 앱이 백그라운드에 있으면 startStreaming()이 건너뛰고, onResume()에서 다시 시작한다
+        streamer.stop()
+        startStreaming()
+    }
+
     private fun onJoined(json: JSONObject) {
         playerId = json.optString("assigned_id").ifEmpty { "PLAYER_?" }
         transportMode = json.optString("transport", Packet.TRANSPORT_RELAY)
+        autoFallback = json.optBoolean("auto_fallback", false)
+        fallbackPending = false
+        // 서버가 피드백을 지원하는지 (지원하지 않으면 GAME_FEEDBACK이 오지 않을 뿐 동작은 같다)
+        Log.i(TAG, "game_feedback 지원: ${json.optBoolean("game_feedback", false)}")
+        // 방에 새로 입장했으므로 피드백 처리 기록을 비운다 (중계 전환·재경기 때는 유지)
+        handledFeedbackIds.clear()
+        clearFeedback()
         iceServers = RtcClient.parseIceServers(json)
         streamer.resetSequence()
         binding.tvWaitingNote.text =
@@ -223,7 +283,7 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
 
     /** p2p: 입장 직후 PC가 보내는 Offer로 WebRTC 연결을 시작한다 */
     private fun onOffer(json: JSONObject) {
-        if (!isP2p()) {
+        if (!isP2p() || fallbackPending) {
             Log.w(TAG, "relay 모드인데 Offer를 받음 → 무시")
             return
         }
@@ -235,7 +295,7 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
             RtcClient(this, iceServers, { message -> ws?.send(message) }, this).also { it.handleOffer(sdp) }
         } catch (e: Exception) {
             Log.e(TAG, "WebRTC 초기화 실패", e)
-            leave("직접 연결 준비 실패: ${e.message}")
+            onRtcFailed("직접 연결 준비 실패: ${e.message}")
             return
         }
         binding.tvWaitingNote.text = "PC와 직접 연결 중..."
@@ -246,6 +306,11 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
         val code = json.optString("code")
         val msg = json.optString("message").ifEmpty { code }
         Log.w(TAG, "서버 오류 $code: $msg")
+        if (fallbackPending) {
+            // 서버가 중계 전환을 거절함. 전환 중 화면에 멈춰 있지 않도록 방을 나간다
+            leave("서버 중계 전환 실패: $msg ($code)")
+            return
+        }
         if (playerId == null) {
             // 입장 단계 오류 (INVALID_PIN, ROOM_FULL 등). 연결을 정리하고 다시 시도할 수 있게 한다
             leave("입장 실패: $msg ($code)")
@@ -266,6 +331,7 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
     // ---- WebRTC 콜백 (메인 스레드)
 
     override fun onChannelOpen() {
+        if (!isP2p() || fallbackPending) return
         binding.tvWaitingNote.text = "PC와 직접 연결됨 (WebRTC)"
         vibrate(40)
     }
@@ -273,20 +339,37 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
     /** DataChannel로 온 메시지. p2p 모드의 GAME_START는 여기로 온다 */
     override fun onChannelMessage(json: JSONObject) {
         Log.d(TAG, "DataChannel 수신: $json")
-        when (json.optString("type")) {
+        val type = json.optString("type")
+        // 피드백은 전환 중에 도착해도 놓치지 않게 먼저 처리한다 (event_id로 중복은 걸러진다)
+        if (type == Packet.GAME_FEEDBACK) { onGameFeedback(json); return }
+        if (!isP2p() || fallbackPending) return
+        when (type) {
             Packet.GAME_START -> startGame()
             else -> Log.w(TAG, "처리하지 않은 DataChannel 메시지: $json")
         }
     }
 
     override fun onRtcFailed(reason: String) {
+        if (!isP2p() || fallbackPending) return
+        streamer.stop()
+        rtc?.close()
         rtc = null
+        if (autoFallback) {
+            fallbackPending = true
+            if (ws?.send(Packet.fallbackRelay()) == true) {
+                binding.tvWaitingNote.text = "서버 중계로 전환 중..."
+                ui.postDelayed(fallbackTimeout, Config.FALLBACK_ACK_TIMEOUT_MS)
+                return
+            }
+        }
         leave("직접 연결 실패: $reason\n다시 입장하거나, 서버를 TRANSPORT=relay로 실행하세요")
     }
 
     private fun isP2p() = transportMode == Packet.TRANSPORT_P2P
 
     private fun leave(status: String) {
+        ui.removeCallbacks(fallbackTimeout)
+        clearFeedback()
         streamer.stop()
         rtc?.close()
         rtc = null
@@ -294,6 +377,8 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
         ws = null
         playerId = null
         transportMode = Packet.TRANSPORT_RELAY
+        autoFallback = false
+        fallbackPending = false
         iceServers = emptyList()
         testMode = false
         volumeUpHeld = false
@@ -305,8 +390,26 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
     // ------------------------------------------------------------------ 게임
 
     private fun startGame() {
+        if (playerId == null) return
+        if (gameScreen()) {
+            // 이미 게임 중 (중계 전환 후 서버가 GAME_START를 다시 보낸 경우 등). 전송만 살아 있게 한다
+            if (!streamer.isRunning) startStreaming()
+            return
+        }
+        show(Screen.PLAYING)
+        vibrate(120)
+        startStreaming()
+    }
+
+    /**
+     * 지금 전송 통로로 SENSOR 전송을 (다시) 시작한다. seq는 이어서 증가한다.
+     * 앱이 화면에 보이는 동안(onResume ~ onPause)에만 보낸다.
+     * 백그라운드에서는 센서가 해제돼 자세값이 멈춰 있으므로 보내지 않는다.
+     */
+    private fun startStreaming() {
         val id = playerId ?: return
-        val transport = when {
+        if (!resumed || !gameScreen()) return
+        val transport: Transport? = when {
             testMode -> null
             isP2p() -> rtc
             else -> ws
@@ -314,8 +417,6 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
         if (!testMode && transport == null) {
             Log.w(TAG, "전송 통로가 없음 (p2p 연결 전)")
         }
-        show(Screen.PLAYING)
-        vibrate(120)
         streamer.start(id, transport) { currentButton() }
     }
 
@@ -470,14 +571,105 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
         binding.tvSensor.text = text
     }
 
-    private fun vibrate(ms: Long) {
-        val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
-        } else {
-            @Suppress("DEPRECATION")
-            getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+    // ------------------------------------------------------------------ 피드백
+
+    /** 진동 패턴: timings = [대기, 진동, 대기, 진동 ...] (ms), amplitudes = 구간별 세기 (0~255, 0은 쉼) */
+    private class Haptic(val timings: LongArray, val amplitudes: IntArray)
+
+    /** 화면 글자 + 진동 한 묶음. showMs = 글자가 보이는 시간 */
+    private class Feedback(val text: String, val color: Int, val haptic: Haptic, val showMs: Long = 900L)
+
+    private val hideFeedback = Runnable { binding.tvFeedback.visibility = View.INVISIBLE }
+    private var previewIndex = 0
+
+    /** 이미 처리한 GAME_FEEDBACK.event_id. 중계 전환·재경기 때는 유지하고, 새 JOIN_SUCCESS에서 비운다 */
+    private val handledFeedbackIds = HashSet<Long>()
+
+    /** 앞 피드백의 진동이 끝나는 시각 (uptimeMillis). 연달아 온 피드백은 이 뒤로 이어서 재생한다 */
+    private var feedbackBusyUntil = 0L
+
+    /**
+     * PC가 보낸 GAME_FEEDBACK. WebSocket과 DataChannel 양쪽에서 이 함수로 들어온다. 형식은 Packet.GAME_FEEDBACK 참고.
+     * target_id가 내 assigned_id일 때만, 처음 보는 event_id일 때만 처리한다.
+     */
+    private fun onGameFeedback(json: JSONObject) {
+        val me = playerId ?: return
+        if (json.optString("target_id") != me) return
+        if (json.has("event_id")) {
+            val id = json.optLong("event_id", Long.MIN_VALUE)
+            if (id != Long.MIN_VALUE && !handledFeedbackIds.add(id)) return // 이미 받은 이벤트 (경로가 겹친 경우 등)
         }
-        vibrator.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+        val dim = color(R.color.gum_text_dim)
+        val feedback = when (json.optString("event")) {
+            Packet.FEEDBACK_HIT_GIVEN -> Feedback("적중!", GumArt.GOLD,
+                Haptic(longArrayOf(0, 40, 40, 70), intArrayOf(0, 255, 0, 255)))
+            Packet.FEEDBACK_HIT_TAKEN -> Feedback("피격", color(R.color.gum_warning),
+                Haptic(longArrayOf(0, 220), intArrayOf(0, 255)))
+            Packet.FEEDBACK_BLOCK_SUCCESS -> Feedback("막았다!", myColor(),
+                Haptic(longArrayOf(0, 50), intArrayOf(0, 200)))
+            Packet.FEEDBACK_ATTACK_BLOCKED -> Feedback("막혔다", dim,
+                Haptic(longArrayOf(0, 30, 50, 30), intArrayOf(0, 120, 0, 120)))
+            Packet.FEEDBACK_PARRY -> Feedback("패리!", GumArt.GOLD,
+                Haptic(longArrayOf(0, 60, 60, 60), intArrayOf(0, 230, 0, 230)))
+            Packet.FEEDBACK_SET_WIN -> Feedback("세트 승리", GumArt.GOLD,
+                Haptic(longArrayOf(0, 80, 60, 80, 60, 200), intArrayOf(0, 255, 0, 255, 0, 255)), 1600L)
+            Packet.FEEDBACK_SET_LOSS -> Feedback("세트 패배", dim,
+                Haptic(longArrayOf(0, 500), intArrayOf(0, 110)), 1600L)
+            Packet.FEEDBACK_MATCH_WIN -> Feedback("최종 승리!", GumArt.GOLD,
+                Haptic(longArrayOf(0, 100, 70, 100, 70, 100, 70, 350), intArrayOf(0, 255, 0, 255, 0, 255, 0, 255)), 3000L)
+            Packet.FEEDBACK_MATCH_LOSS -> Feedback("최종 패배", dim,
+                Haptic(longArrayOf(0, 700), intArrayOf(0, 110)), 3000L)
+            else -> {
+                Log.w(TAG, "처리하지 않은 피드백: $json")
+                return
+            }
+        }
+        queueFeedback(feedback)
+    }
+
+    /**
+     * 진동이 겹치면 뒤의 것이 앞의 것을 끊으므로, 앞 진동이 끝난 뒤에 이어서 재생한다.
+     * 예: 마지막 타격 HIT_GIVEN 바로 뒤에 SET_WIN이 오면 "적중!" 다음 "세트 승리"
+     */
+    private fun queueFeedback(feedback: Feedback) {
+        val now = SystemClock.uptimeMillis()
+        val startAt = maxOf(now, feedbackBusyUntil)
+        feedbackBusyUntil = startAt + feedback.haptic.timings.sum() + FEEDBACK_GAP_MS
+        ui.postAtTime({ showFeedback(feedback) }, FEEDBACK_TOKEN, startAt)
+    }
+
+    private fun showFeedback(feedback: Feedback) {
+        vibrate(feedback.haptic)
+        if (!gameScreen()) return
+        binding.tvFeedback.text = feedback.text
+        binding.tvFeedback.setTextColor(feedback.color)
+        binding.tvFeedback.visibility = View.VISIBLE
+        ui.removeCallbacks(hideFeedback)
+        ui.postDelayed(hideFeedback, feedback.showMs)
+    }
+
+    /** 아직 재생하지 않은 피드백과 글자를 모두 지운다 */
+    private fun clearFeedback() {
+        ui.removeCallbacksAndMessages(FEEDBACK_TOKEN)
+        ui.removeCallbacks(hideFeedback)
+        feedbackBusyUntil = 0L
+        binding.tvFeedback.visibility = View.INVISIBLE
+    }
+
+    private fun vibrator(): Vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        (getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager).defaultVibrator
+    } else {
+        @Suppress("DEPRECATION")
+        getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+    }
+
+    private fun vibrate(ms: Long) {
+        vibrator().vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+    }
+
+    /** 패턴 진동. 세기 조절을 못 하는 기기는 0이 아닌 구간을 기본 세기로 울린다. 새 진동은 이전 진동을 대체한다 */
+    private fun vibrate(haptic: Haptic) {
+        vibrator().vibrate(VibrationEffect.createWaveform(haptic.timings, haptic.amplitudes, -1))
     }
 
     private fun prefs() = getSharedPreferences("gum_controller", Context.MODE_PRIVATE)
@@ -485,5 +677,15 @@ class MainActivity : AppCompatActivity(), WsClient.Listener, RtcClient.Listener 
     companion object {
         private const val TAG = "GumController"
         private const val PREF_SERVER = "server"
+        /** 연달아 온 피드백 사이의 쉬는 시간 */
+        private const val FEEDBACK_GAP_MS = 120L
+        /** 예약한 피드백을 한꺼번에 취소하기 위한 표식 */
+        private val FEEDBACK_TOKEN = Any()
+        /** 센서 테스트 모드의 피드백 미리보기 순서 */
+        private val PREVIEW_EVENTS = listOf(
+            Packet.FEEDBACK_HIT_GIVEN, Packet.FEEDBACK_HIT_TAKEN, Packet.FEEDBACK_BLOCK_SUCCESS,
+            Packet.FEEDBACK_ATTACK_BLOCKED, Packet.FEEDBACK_PARRY, Packet.FEEDBACK_SET_WIN, Packet.FEEDBACK_SET_LOSS,
+            Packet.FEEDBACK_MATCH_WIN, Packet.FEEDBACK_MATCH_LOSS,
+        )
     }
 }

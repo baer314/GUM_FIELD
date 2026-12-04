@@ -27,7 +27,8 @@ function syncHistory() {
 function render() {
   const live = syncHistory();
   const connectedCount = live.filter((s) => s.state !== 'disconnected').length;
-  const canStart = live.some((s) => s.state === 'ready');
+  const connecting = roomInfo?.transport === 'auto' && live.some(s => ['joined', 'switching'].includes(s.state));
+  const canStart = !connecting && live.some(s => s.state === 'ready');
   const players = [...history.values()];
   GameFront.renderPlayers(players, connectedCount, canStart);
   globalThis.InGameBack?.sync(players, rates);
@@ -49,6 +50,11 @@ async function openRoom(event) {
         if (state === 'joined') { history.delete(id); rates.delete(id); previousCounts.delete(id); }
         if (state === 'disconnected' && history.has(id)) history.get(id).state = state;
         log(`${id}: ${state}`); render();
+        if (state === 'ready' && globalThis.InGameBack?.isActive()) {
+          try {
+            if (GameNetwork.sendGameStart(id)) log(`게임 시작 신호 → ${id}`);
+          } catch (error) { log(`${id} 시작 신호 전송 실패: ${error.message}`); }
+        }
       },
       onSensorData(id, timestamp, payload) {
         syncHistory();
@@ -69,7 +75,7 @@ GameFront.bindEvents({
       const count = GameNetwork.sendGameStart(); startedAt ||= new Date().toISOString();
       log(`게임 시작 신호 → ${count}명`);
       syncHistory();
-      globalThis.InGameBack?.start([...history.values()], rates);
+      globalThis.InGameBack?.start([...history.values()], rates, GameNetwork.endGame);
     } catch (error) { log(error.message); }
   },
   onCloseRoom() {
